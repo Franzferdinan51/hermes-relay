@@ -23,10 +23,12 @@ import { jsx, jsxs } from 'react/jsx-runtime'
 
 const ID = 'hermes-relay'
 
-/** Direct URL of a plugin-API route on the gateway serving this page
- * (for <img>/<video> sources and file staging uploads, which the JSON
- * rest channel can't carry). Same origin, same gateway auth as the
- * page itself. */
+/** Direct URL of a plugin-API route on the gateway serving this page.
+ * FALLBACK ONLY for media: browser-native loads (<img>, <video>, a
+ * download click) cannot attach the host's auth header the way
+ * ctx.rest does, so attachments normally arrive with a signed
+ * media_url in the /state payload and AttachmentView prefers it;
+ * this plain path is for older backends that don't mint one. */
 function apiUrl(path) {
   return `/api/plugins/hermes-relay${path}`
 }
@@ -94,9 +96,11 @@ function renderRich(text) {
 /** One attachment inside a thread message: inline image/video/audio
  * when it has arrived, a download chip for other types, a muted note
  * when the blob hasn't landed (or was collected). Media is served
- * decrypted by the plugin API — the same trust path as bodies. */
+ * decrypted by the plugin API; the src is the signed media_url from
+ * the payload — a browser-native load can't send the host's auth
+ * header, so the short-lived signature in the URL is its credential. */
 function AttachmentView({ message, att }) {
-  const url = apiUrl(`/attachment/${encodeURIComponent(message.id)}/${encodeURIComponent(att.id)}`)
+  const url = att.media_url || apiUrl(`/attachment/${encodeURIComponent(message.id)}/${encodeURIComponent(att.id)}`)
   if (att.state !== 'ready') {
     return jsx('div', {
       className: 'text-(--ui-text-tertiary)',
@@ -181,18 +185,22 @@ function RelayPage() {
   const fileInputRef = useRef(null)
   const replyFileInputRef = useRef(null)
 
-  // Stage picked/dropped/pasted files with the plugin API (raw body,
-  // streamed server-side); the returned paths are what /send takes.
+  // Stage picked/dropped/pasted files with the plugin API (streamed
+  // to disk server-side); the returned paths are what /send takes.
+  // Files go through ctx.rest's upload channel — the host bridge
+  // attaches its auth header to that call, which a raw fetch from
+  // this page cannot do (it would 401 like the old media URLs did).
   const stageFiles = async (fileList, addStaged) => {
     for (const file of Array.from(fileList || [])) {
       try {
-        const resp = await fetch(apiUrl('/attachments/stage'), {
+        const info = await rest('/attachments/stage', {
           method: 'POST',
-          headers: { 'X-Relay-Filename': encodeURIComponent(file.name) },
-          body: file
+          upload: {
+            filename: file.name,
+            contentType: file.type || undefined,
+            bytes: await file.arrayBuffer()
+          }
         })
-        if (!resp.ok) throw new Error(`staging failed (${resp.status})`)
-        const info = await resp.json()
         addStaged(prev => [...prev, info])
       } catch (e) {
         setError(errText(e))

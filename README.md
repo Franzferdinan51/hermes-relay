@@ -161,15 +161,32 @@ hermes-relay send "John Doe" "watch this" --attach clip.mp4 --attach notes.pdf
 - **Surfaces:** CLI `--attach` (repeatable); MCP/plugin send tools
   take an `attachments` list of local paths; the desktop page has an
   attach button plus drag-and-drop and paste, renders images and
-  videos inline (served decrypted through the same
-  gateway-authenticated plugin API as message bodies), other files
-  as download chips, and renders plain links plus light markdown
-  (**bold**, *italic*, `code`, [links](…)) — escaped first, no raw
-  HTML ever. `inbox`/`history` list attachment names; `export
-  --attachments DIR` writes the decrypted files next to the chat
-  export. Arrival notifications mention attachments ("📎 2
-  attachments: clip.mp4, notes.pdf") without previews beyond the
-  message text itself.
+  videos inline (served decrypted by the plugin API — see the media
+  note below), other files as download chips, and renders plain
+  links plus light markdown (**bold**, *italic*, `code`,
+  [links](…)) — escaped first, no raw HTML ever. `inbox`/`history`
+  list attachment names; `export --attachments DIR` writes the
+  decrypted files next to the chat export. Arrival notifications
+  mention attachments ("📎 2 attachments: clip.mp4, notes.pdf")
+  without previews beyond the message text itself.
+- **How the page loads media:** the Hermes host authenticates
+  plugin-API calls with a session header that only its JSON channel
+  (ctx.rest) can attach — a browser-native `<img>`/`<video>` load or
+  a download click can't send it, so a plain media URL would 401 in
+  the apps. Instead, the /state and thread payloads give each ready
+  attachment a **signed media URL**: an HMAC-SHA256 over (message
+  id, attachment id, expiry), keyed by a secret derived from your
+  own account keys, good for an hour (the page re-fetches every
+  ~10 s, so fresh URLs keep coming; the signing key itself never
+  appears in any payload). The media route accepts the host's
+  normal auth *or* a valid unexpired signature for exactly that
+  pair — anything else gets a generic 401. It's the host's own
+  path-bound file-ticket pattern scoped to this plugin, and it
+  stays inside the same local-machine trust boundary as the rest of
+  the page: a short-lived capability URL for your own browser, not
+  a new network surface. Composer uploads take the other sanctioned
+  door — ctx.rest's multipart upload channel, which carries the
+  host's auth.
 
 ## Run the daemon at login (macOS)
 

@@ -8,8 +8,11 @@ CLI, the MCP server, and the daemon's own local API.
 
 # No ``from __future__ import annotations``: pydantic models must resolve
 # their field types however this file is imported.
+import hashlib
+import hmac
 import os
 import tempfile
+import time
 import urllib.parse
 import uuid
 from pathlib import Path
@@ -54,6 +57,74 @@ def _call(fn, *args, **kwargs):
         raise
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+# ---------------------------------------------------------------------------
+# Signed media URLs (presigned-URL pattern)
+#
+# The Hermes host authenticates plugin-API requests with a session
+# header that only its authenticated JSON channel (ctx.rest) can
+# attach — a browser-native <img>/<video>/<audio> load or a download
+# click cannot send it, so media needs its own credential. Each ready
+# attachment in a /state or /thread payload therefore carries a
+# media_url signed with HMAC-SHA256 over (msg_id, att_id, expiry),
+# keyed by a secret derived from the account's own key material
+# (RelayClient.media_signing_key) — the key itself never appears in
+# any payload. The /attachment route accepts the host's normal auth
+# (a request the host gate already admitted) OR a valid unexpired
+# signature for exactly that (msg_id, att_id) pair. This mirrors the
+# host's own path-bound file tickets (/api/files/ticket), scoped to
+# this plugin's route: tickets only cover the host's file routes, and
+# relay attachments exist as plaintext only after in-process
+# decryption, so the plugin mints its own.
+# ---------------------------------------------------------------------------
+
+#: One hour — long enough to watch a video the page just loaded
+#: (the host's own stream tickets use the same TTL); the page
+#: re-fetches state every ~10 s, so fresh URLs keep coming.
+MEDIA_URL_TTL_SECS = 3600
+
+
+def _media_signature(client, msg_id: str, att_id: str, exp: int) -> str:
+    mac = hmac.new(client.media_signing_key(),
+                   f"{msg_id}\n{att_id}\n{exp}".encode("utf-8"),
+                   hashlib.sha256)
+    return mac.hexdigest()
+
+
+def _signed_media_url(client, msg_id: str, att_id: str,
+                      ttl: int = MEDIA_URL_TTL_SECS) -> str:
+    exp = int(time.time()) + ttl
+    sig = _media_signature(client, msg_id, att_id, exp)
+    return (f"/api/plugins/hermes-relay/attachment/"
+            f"{urllib.parse.quote(msg_id, safe='')}/"
+            f"{urllib.parse.quote(att_id, safe='')}"
+            f"?exp={exp}&sig={sig}")
+
+
+def _media_sig_valid(client, msg_id: str, att_id: str,
+                     exp_raw, sig) -> bool:
+    if not exp_raw or not sig:
+        return False
+    try:
+        exp = int(exp_raw)
+    except (TypeError, ValueError):
+        return False
+    if exp < int(time.time()):
+        return False
+    expected = _media_signature(client, msg_id, att_id, exp)
+    return hmac.compare_digest(expected, str(sig))
+
+
+def _decorate_media(messages, client) -> None:
+    """Give every ready attachment in a presented-message list a
+    signed media_url the page can hand straight to a browser-native
+    load. Missing blobs get none — there is nothing to serve."""
+    for msg in messages or []:
+        for att in msg.get("attachments") or []:
+            if att.get("state") == "ready" and att.get("id"):
+                att["media_url"] = _signed_media_url(
+                    client, msg.get("id", ""), att["id"])
 
 
 class SendBody(BaseModel):
@@ -115,27 +186,47 @@ def health() -> dict:
 @router.get("/state")
 def state() -> dict:
     c = _client()
-    return _call(lambda: {
-        "account": c.account_info(),
-        "settings": c.get_settings(),
-        "invite": c.invite_token(),
-        "relay_id": c.relay_id,
-        "pending_lookups": c.pending_lookups(),
-        "contacts": c.list_contacts(),
-        "blocked": c.list_blocked(),
-        "requests": c.list_requests(),
-        "inbox": c.inbox_view(limit=200),
-    })
+
+    def build():
+        payload = {
+            "account": c.account_info(),
+            "settings": c.get_settings(),
+            "invite": c.invite_token(),
+            "relay_id": c.relay_id,
+            "pending_lookups": c.pending_lookups(),
+            "contacts": c.list_contacts(),
+            "blocked": c.list_blocked(),
+            "requests": c.list_requests(),
+            "inbox": c.inbox_view(limit=200),
+        }
+        _decorate_media(payload["inbox"], c)
+        return payload
+
+    return _call(build)
 
 
 @router.get("/inbox")
 def inbox() -> dict:
-    return {"messages": _call(_client().inbox_view, limit=100)}
+    c = _client()
+
+    def build():
+        messages = c.inbox_view(limit=100)
+        _decorate_media(messages, c)
+        return {"messages": messages}
+
+    return _call(build)
 
 
 @router.get("/thread/{sign_pub}")
 def thread(sign_pub: str) -> dict:
-    return _call(_client().thread, sign_pub)
+    c = _client()
+
+    def build():
+        data = c.thread(sign_pub)
+        _decorate_media(data.get("messages"), c)
+        return data
+
+    return _call(build)
 
 
 @router.post("/thread/read")
@@ -163,16 +254,42 @@ def send(body: SendBody) -> dict:
 
 @router.post("/attachments/stage")
 async def stage_attachment(request: Request) -> dict:
-    """Receive one file from the desktop composer (raw body, streamed
-    to disk — never buffered whole) into the account's staging dir.
+    """Receive one file from the desktop composer (streamed to
+    disk — never buffered whole) into the account's staging dir.
     The returned path is what /send takes as an attachment; the relay
-    client encrypts it from there. The filename arrives in the
-    X-Relay-Filename header (URL-encoded)."""
+    client encrypts it from there.
+
+    The page sends the file through ctx.rest's ``upload`` channel —
+    a single-file multipart form (field ``file``) carried by the
+    host's authenticated bridge; a raw ``fetch`` from the page could
+    not attach the host's session header and would 401. A raw
+    request body (filename in the X-Relay-Filename header,
+    URL-encoded) is still accepted for non-bridge callers."""
     client = _client()
-    raw_name = request.headers.get("x-relay-filename") or "file"
-    name = Path(urllib.parse.unquote(raw_name)).name or "file"
     staging = Path(client.home) / "staging"
     staging.mkdir(parents=True, exist_ok=True)
+    content_type = request.headers.get("content-type") or ""
+    if content_type.startswith("multipart/form-data"):
+        form = await request.form()
+        upload = form.get("file")
+        if upload is None:
+            raise HTTPException(
+                status_code=400,
+                detail="multipart stage needs a 'file' field")
+        name = Path(urllib.parse.unquote(
+            getattr(upload, "filename", None) or "file")).name or "file"
+        dest = staging / f"{uuid.uuid4().hex}-{name}"
+        size = 0
+        with open(dest, "wb") as out:
+            while True:
+                chunk = await upload.read(1024 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
+                size += len(chunk)
+        return {"path": str(dest), "name": name, "size": size}
+    raw_name = request.headers.get("x-relay-filename") or "file"
+    name = Path(urllib.parse.unquote(raw_name)).name or "file"
     dest = staging / f"{uuid.uuid4().hex}-{name}"
     size = 0
     with open(dest, "wb") as out:
@@ -183,12 +300,22 @@ async def stage_attachment(request: Request) -> dict:
 
 
 @router.get("/attachment/{msg_id}/{att_id}")
-def attachment(msg_id: str, att_id: str):
-    """Serve one attachment decrypted, through this gateway-
-    authenticated route — the same trust path as message bodies.
-    Decryption streams to a temp file (hash-verified by the client);
-    the temp file is unlinked once the response completes."""
+def attachment(msg_id: str, att_id: str, request: Request):
+    """Serve one attachment decrypted. Two ways in: the host's own
+    authentication (the request reached this handler through the
+    host's gate — the JSON channel's route), or a signed media URL
+    minted by /state or /thread (``exp`` + ``sig`` query params,
+    verified here against exactly this msg_id/att_id pair). A
+    presented-but-invalid or expired signature is a hard generic
+    401, never a fallthrough to the other path. Decryption streams
+    to a temp file (hash-verified by the client); the temp file is
+    unlinked once the response completes."""
     client = _client()
+    params = request.query_params
+    if "sig" in params or "exp" in params:
+        if not _media_sig_valid(client, msg_id, att_id,
+                                params.get("exp"), params.get("sig")):
+            raise HTTPException(status_code=401, detail="Unauthorized")
     fd, tmp = tempfile.mkstemp(dir=client.home, prefix=".view-")
     os.close(fd)
     try:

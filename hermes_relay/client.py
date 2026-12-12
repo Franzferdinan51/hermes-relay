@@ -155,6 +155,20 @@ class RelayClient:
         IPs stay under the hood; this is what you hand out."""
         return identity_relay_id(self.identity)
 
+    def media_signing_key(self) -> bytes:
+        """Key for the plugin API's short-lived signed media URLs,
+        derived from this account's signing seed via HKDF with a
+        dedicated label. The seed itself never leaves the keyfile;
+        the derived key can do nothing but sign/verify media URLs
+        (see hermes_plugin/dashboard/plugin_api.py)."""
+        cached = getattr(self, "_media_signing_key", None)
+        if cached is None:
+            from .crypto import _hkdf_sha256
+            cached = _hkdf_sha256(bytes(self.identity.sign_key),
+                                  info=b"hermes-relay/media-url/v1")
+            self._media_signing_key = cached
+        return cached
+
     @property
     def my_addresses(self) -> list:
         """Our advertised candidate addresses, in the order WE chose.
