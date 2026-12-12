@@ -28,6 +28,28 @@ from starlette.background import BackgroundTask
 
 router = APIRouter()
 
+# Shared media-cache helpers live in hermes_plugin/media_cache.py
+# (also used by the notifier and relay_download_attachment). This
+# module may be loaded as a package submodule, as a top-level file
+# by the host, or standalone in tests, so try each import shape.
+try:
+    from hermes_plugin.media_cache import (  # noqa: E402
+        _ensure_media_file, _media_cache_path, _media_ext)
+except Exception:  # pragma: no cover - host/standalone load shapes
+    try:
+        from ..media_cache import (  # noqa: E402
+            _ensure_media_file, _media_cache_path, _media_ext)
+    except Exception:  # pragma: no cover
+        import importlib.util as _ilu
+        _spec = _ilu.spec_from_file_location(
+            "hermes_plugin_media_cache",
+            Path(__file__).resolve().parent.parent / "media_cache.py")
+        _mod = _ilu.module_from_spec(_spec)
+        _spec.loader.exec_module(_mod)
+        _ensure_media_file = _mod._ensure_media_file
+        _media_cache_path = _mod._media_cache_path
+        _media_ext = _mod._media_ext
+
 _CLIENT = None
 
 
@@ -154,48 +176,8 @@ def _profile_home() -> Path:
         return Path.home() / ".hermes"
 
 
-def _media_ext(att) -> str:
-    ext = Path(att.get("name") or "").suffix.lower()
-    if re.fullmatch(r"\.[a-z0-9]{1,10}", ext):
-        return ext
-    guessed = mimetypes.guess_extension(att.get("mime") or "") or ""
-    return guessed if re.fullmatch(r"\.[a-z0-9]{1,10}", guessed) \
-        else ""
-
-
-def _media_cache_path(client, att) -> Path:
-    safe_id = re.sub(r"[^A-Za-z0-9_-]", "-", str(att["id"]))
-    digest = str(att.get("sha256") or att.get("id") or "file")[:16]
-    return Path(client.home) / "media" / \
-        f"{safe_id}-{digest}{_media_ext(att)}"
-
-
-def _ensure_media_file(client, msg_id: str, att) -> Optional[Path]:
-    """The attachment decrypted into the media cache, or None when
-    it cannot be produced. The name is content-addressed and the
-    size is checked, so a ready file is decrypted exactly once;
-    reuse refreshes its mtime, which is the sweep's liveness
-    signal. Written owner-only via a temp file + atomic replace."""
-    dest = _media_cache_path(client, att)
-    try:
-        if dest.is_file() and (not att.get("size")
-                               or dest.stat().st_size == att["size"]):
-            os.utime(dest, None)
-            return dest.resolve()
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=dest.parent, prefix=".dec-")
-        os.close(fd)
-        try:
-            client.decrypt_attachment_to(msg_id, att["id"], tmp)
-            os.chmod(tmp, 0o600)
-            os.replace(tmp, dest)
-        except Exception:
-            Path(tmp).unlink(missing_ok=True)
-            return None
-        return dest.resolve()
-    except OSError:
-        return None
-
+# _media_ext / _media_cache_path / _ensure_media_file are
+# imported from hermes_plugin/media_cache.py (see top of file).
 
 def _sweep_media_cache(client) -> None:
     """Delete media-cache files no live ticket can still redeem
@@ -216,6 +198,31 @@ def _sweep_media_cache(client) -> None:
                 entry.unlink()
         except OSError:
             pass
+
+
+def _media_url_prefix(request=None, base_url=None) -> str:
+    """Absolute-URL prefix for media URLs. The desktop renderer is
+    a file:// document, so a relative media_url resolves to
+    file:///api/... and no HTTP request is ever made; prefixing
+    with the request's base URL makes it an absolute http(s) URL.
+    Empty when no request/base is available (relative URL, as
+    before)."""
+    if base_url is not None:
+        try:
+            return str(base_url).rstrip("/")
+        except Exception:
+            return ""
+    if request is not None:
+        try:
+            return str(request.base_url).rstrip("/")
+        except Exception:
+            return ""
+    return ""
+
+
+def _absolute_media_url(url, request=None, base_url=None) -> str:
+    prefix = _media_url_prefix(request=request, base_url=base_url)
+    return f"{prefix}{url}" if prefix else url
 
 
 def _ticket_media_url(client, msg, att, request,
@@ -239,7 +246,9 @@ def _ticket_media_url(client, msg, att, request,
     with _ticket_cache_lock:
         cached = _ticket_cache.get(key)
         if cached and now - cached[1] < _TICKET_REUSE_SECS[route]:
-            return cached[0]
+            # Cache stores the relative ticket URL; prefix at
+            # hand-out so reuse works for any request base.
+            return _absolute_media_url(cached[0], request=request)
         if mint_budget[0] <= 0:
             return None
         mint_budget[0] -= 1
@@ -273,7 +282,7 @@ def _ticket_media_url(client, msg, att, request,
            f"&ticket={ticket}")
     with _ticket_cache_lock:
         _ticket_cache[key] = (url, now)
-    return url
+    return _absolute_media_url(url, request=request)
 
 
 # ---------------------------------------------------------------------------
@@ -304,13 +313,15 @@ def _media_signature(client, msg_id: str, att_id: str, exp: int) -> str:
 
 
 def _signed_media_url(client, msg_id: str, att_id: str,
-                      ttl: int = MEDIA_URL_TTL_SECS) -> str:
+                      ttl: int = MEDIA_URL_TTL_SECS,
+                      base_url=None) -> str:
     exp = int(time.time()) + ttl
     sig = _media_signature(client, msg_id, att_id, exp)
-    return (f"/api/plugins/hermes-relay/attachment/"
-            f"{urllib.parse.quote(msg_id, safe='')}/"
-            f"{urllib.parse.quote(att_id, safe='')}"
-            f"?exp={exp}&sig={sig}")
+    url = (f"/api/plugins/hermes-relay/attachment/"
+           f"{urllib.parse.quote(msg_id, safe='')}/"
+           f"{urllib.parse.quote(att_id, safe='')}"
+           f"?exp={exp}&sig={sig}")
+    return _absolute_media_url(url, base_url=base_url)
 
 
 def _media_sig_valid(client, msg_id: str, att_id: str,
@@ -335,6 +346,12 @@ def _decorate_media(messages, client, request=None) -> None:
     else the signed plugin URL. Missing blobs get none — there is
     nothing to serve."""
     _sweep_media_cache(client)
+    base_url = None
+    if request is not None:
+        try:
+            base_url = str(request.base_url)
+        except Exception:
+            base_url = None
     mint_budget = [_MAX_MINTS_PER_DECORATE]
     for msg in messages or []:
         for att in msg.get("attachments") or []:
@@ -343,7 +360,8 @@ def _decorate_media(messages, client, request=None) -> None:
                                         mint_budget)
                 if url is None:
                     url = _signed_media_url(
-                        client, msg.get("id", ""), att["id"])
+                        client, msg.get("id", ""), att["id"],
+                        base_url=base_url)
                 att["media_url"] = url
 
 

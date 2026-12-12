@@ -27,6 +27,7 @@ provides_tools:
   - relay_send_message
   - relay_inbox
   - relay_mark_read
+  - relay_download_attachment
   - relay_history
   - relay_export_chat
   - relay_get_settings

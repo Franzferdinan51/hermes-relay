@@ -16,9 +16,12 @@ delete_account.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import sys
+import tempfile
 from pathlib import Path
 
 from .client import RelayClient, RelayError
@@ -139,6 +142,14 @@ TOOLS = [
     _tool("inbox",
           "Read unread incoming messages (marks them read).",
           {"limit": {"type": "integer"}}),
+    _tool("relay_download_attachment",
+          "Fetch one attachment of one relay message as a readable "
+          "local file: decrypts it into the media cache "
+          "(idempotent) and returns path, name, size, sha256, and "
+          "mime. Read the returned path to see the attachment.",
+          {"message_id": {"type": "string"},
+           "attachment_id": {"type": "string"}},
+          ["message_id", "attachment_id"]),
     _tool("relay_mark_read",
           "Mark incoming messages as read WITHOUT telling the sender "
           "— read state is local-only bookkeeping (hermes-relay has "
@@ -211,6 +222,89 @@ TOOLS = [
 ]
 
 
+def _download_attachment_fallback(client, message_id, attachment_id):
+    """Self-contained equivalent of hermes_plugin.media_cache.
+    download_attachment, for MCP embeddings where the Hermes
+    plugin package is not installed alongside hermes_relay."""
+    found = None
+    store = getattr(client, "store", None)
+    get_message = getattr(store, "get_message", None) \
+        if store is not None else None
+    public = getattr(client, "_public_attachments", None)
+    rows = []
+    if callable(get_message) and callable(public):
+        row = get_message(message_id) if message_id else None
+        if row:
+            rows = [{"id": message_id,
+                     "attachments": public(row)}]
+    if not rows:
+        for view_name in ("inbox_view", "history"):
+            view = getattr(client, view_name, None)
+            if callable(view):
+                try:
+                    rows = view(limit=200)
+                except Exception:
+                    rows = []
+                if rows:
+                    break
+    for row in rows or []:
+        if isinstance(row, dict) and row.get("id") == message_id:
+            for att in row.get("attachments") or []:
+                if isinstance(att, dict) and att.get("id") == attachment_id:
+                    found = att
+                    break
+        if found:
+            break
+    if not found:
+        raise RelayError(
+            f"no attachment {attachment_id!r} on message {message_id!r}")
+    att = dict(found)
+    if not att.get("id"):
+        att["id"] = attachment_id
+    ext = Path(att.get("name") or "").suffix.lower()
+    if not re.fullmatch(r"\.[a-z0-9]{1,10}", ext or ""):
+        ext = ""
+    safe_id = re.sub(r"[^A-Za-z0-9_-]", "-", str(att["id"]))
+    digest = str(att.get("sha256") or att.get("id") or "file")[:16]
+    dest = Path(client.home) / "media" / f"{safe_id}-{digest}{ext}"
+    if not (dest.is_file()
+            and (not att.get("size")
+                 or dest.stat().st_size == att["size"])):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=dest.parent, prefix=".dec-")
+        os.close(fd)
+        try:
+            client.decrypt_attachment_to(message_id, att["id"], tmp)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, dest)
+        except Exception:
+            Path(tmp).unlink(missing_ok=True)
+            raise
+    else:
+        os.utime(dest, None)
+    dest = dest.resolve()
+    sha = att.get("sha256") or ""
+    if not sha:
+        h = hashlib.sha256()
+        with dest.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                h.update(chunk)
+        sha = h.hexdigest()
+    return {"path": str(dest), "name": att.get("name") or "file",
+            "size": dest.stat().st_size, "sha256": sha,
+            "mime": att.get("mime") or "application/octet-stream"}
+
+
+def _download_attachment(client, message_id, attachment_id):
+    try:
+        from hermes_plugin.media_cache import \
+            download_attachment as _dl
+    except Exception:
+        return _download_attachment_fallback(
+            client, message_id, attachment_id)
+    return _dl(client, message_id, attachment_id)
+
+
 class RelayMCPServer:
     def __init__(self, home=None, discovery=None):
         self.home = home or os.environ.get("HERMES_RELAY_HOME")
@@ -272,6 +366,10 @@ class RelayMCPServer:
                           attachments=args.get("attachments"))
         if name == "inbox":
             return {"messages": c.inbox(limit=int(args.get("limit", 50)))}
+        if name in ("relay_download_attachment", "download_attachment"):
+            return _download_attachment(
+                c, args.get("message_id") or "",
+                args.get("attachment_id") or "")
         if name == "relay_mark_read":
             return c.mark_read(ids=args.get("ids"),
                                contact=args.get("contact"),

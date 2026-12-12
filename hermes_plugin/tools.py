@@ -129,6 +129,21 @@ def inbox(args, **kwargs):
         limit=int(args.get("limit", 50)))})
 
 
+def download_attachment(args, **kwargs):
+    def _go(c):
+        try:
+            from .media_cache import download_attachment as _dl
+        except Exception:  # pragma: no cover - direct-module shape
+            from hermes_plugin.media_cache import \
+                download_attachment as _dl
+        return _dl(c,
+                   args.get("message_id") or args.get("messageId")
+                   or args.get("msg_id") or "",
+                   args.get("attachment_id") or args.get("attachmentId")
+                   or args.get("att_id") or "")
+    return _run(_go)
+
+
 def mark_read(args, **kwargs):
     return _run(lambda c: c.mark_read(
         ids=args.get("ids"), contact=args.get("contact"),
@@ -183,6 +198,7 @@ HANDLERS = {
     "relay_send_message": send_message,
     "relay_inbox": inbox,
     "relay_mark_read": mark_read,
+    "relay_download_attachment": download_attachment,
     "relay_history": history,
     "relay_export_chat": export_chat,
     "relay_get_settings": get_settings,

@@ -32,6 +32,7 @@ import mimetypes
 import os
 import time
 from dataclasses import dataclass
+from types import SimpleNamespace
 from pathlib import Path
 
 import pytest
@@ -265,9 +266,11 @@ def test_media_urls_are_host_ticket_urls(served):
     assert pic["state"] == "ready" and clip["state"] == "ready"
     # Images ride the download route; streamable video the stream
     # route. Both carry exactly the minted path query + ticket.
-    assert pic["media_url"].startswith("/api/fs/download?path=")
+    assert pic["media_url"].startswith(
+        "http://testserver/api/fs/download?path=")
     assert "&ticket=" in pic["media_url"]
-    assert clip["media_url"].startswith("/api/files/stream?path=")
+    assert clip["media_url"].startswith(
+        "http://testserver/api/files/stream?path=")
     assert "&ticket=" in clip["media_url"]
     # The authorities were built the way the host's own ticket
     # endpoint builds them: the decrypted media-cache file, owned
@@ -286,7 +289,7 @@ def test_media_urls_are_host_ticket_urls(served):
     tatts = {a["name"]: a
              for a in r.json()["messages"][0]["attachments"]}
     assert tatts["pic.png"]["media_url"].startswith(
-        "/api/fs/download?path=")
+        "http://testserver/api/fs/download?path=")
 
 
 def test_image_loads_headerless_byte_exact(served):
@@ -388,7 +391,7 @@ def test_signed_fallback_when_host_tickets_unavailable(served):
     plugin_api._host_file_tickets = lambda: None
     _msg, atts = state_attachments(tc)
     url = atts["pic.png"]["media_url"]
-    assert url.startswith(f"{PREFIX}/attachment/")
+    assert url.startswith(f"http://testserver{PREFIX}/attachment/")
     assert "sig=" in url and "exp=" in url
 
 
@@ -436,6 +439,42 @@ def test_media_cache_decrypts_once_and_sweeps(served):
         assert cached[0].exists()
     finally:
         client.decrypt_attachment_to = original
+
+
+def test_media_urls_absolute_with_request_relative_without(served):
+    """The desktop renderer is a file:// document: a relative
+    media_url would resolve to file:///api/... and never reach
+    HTTP. With a request carrying a base_url both the ticket and
+    signed paths must be absolute; without a request they stay
+    relative."""
+    plugin_api, client, _tc, _bob, _t, _p = served
+    fake_req = SimpleNamespace(base_url="http://host.test/")
+    # Signed path, directly.
+    signed_abs = plugin_api._signed_media_url(
+        client, "m1", "a1", base_url="http://host.test/")
+    assert signed_abs.startswith(
+        "http://host.test/api/plugins/hermes-relay/attachment/m1/a1?")
+    assert "sig=" in signed_abs
+    signed_rel = plugin_api._signed_media_url(client, "m1", "a1")
+    assert signed_rel.startswith(
+        "/api/plugins/hermes-relay/attachment/m1/a1?")
+    # Ticket path, via decoration (host tickets wired by fixture).
+    msgs = client.inbox_view(limit=10)
+    plugin_api._decorate_media(msgs, client, fake_req)
+    atts = {a["name"]: a for a in msgs[0]["attachments"]}
+    assert atts["pic.png"]["media_url"].startswith(
+        "http://host.test/api/fs/download?path=")
+    assert atts["clip.mp4"]["media_url"].startswith(
+        "http://host.test/api/files/stream?path=")
+    # Same decoration with no request: relative again (served
+    # from the ticket cache, still prefixed correctly).
+    msgs2 = client.inbox_view(limit=10)
+    plugin_api._decorate_media(msgs2, client, None)
+    atts2 = {a["name"]: a for a in msgs2[0]["attachments"]}
+    assert atts2["pic.png"]["media_url"].startswith(
+        "/api/fs/download?path=")
+    assert atts2["clip.mp4"]["media_url"].startswith(
+        "/api/files/stream?path=")
 
 
 def test_stage_accepts_rest_upload_multipart(served):

@@ -59,21 +59,32 @@ import logging
 import threading
 from pathlib import Path
 
+try:
+    from .media_cache import _ensure_media_file
+except Exception:  # pragma: no cover - direct-module import shape
+    from hermes_plugin.media_cache import _ensure_media_file  # noqa: E402
+
 logger = logging.getLogger(__name__)
 
 STATE_FILENAME = "notify-state.json"
 _PREVIEW_CHARS = 280
 
 
-def format_message_notification(msg: dict) -> str:
-    """The injected turn text for one new relay message."""
+def format_message_notification(msg: dict,
+                                  local_paths: dict | None = None) -> str:
+    """The injected turn text for one new relay message.
+
+    Attachment names/count only in the base text — never contents.
+    When *local_paths* maps an attachment id to a materialized
+    local file (local targets only, see InboxNotifier), one line
+    per such attachment gives its path. Either way, attachments
+    carry a relay_download_attachment hint so the agent can fetch
+    a local copy on demand; no local path is ever included unless
+    it was materialized for this (local) target."""
     name = msg.get("peer_name") or "a relay contact"
     body = (msg.get("body") or "").strip()
     if len(body) > _PREVIEW_CHARS:
         body = body[:_PREVIEW_CHARS].rstrip() + "…"
-    # Attachment names/count only — the same metadata the inbox list
-    # itself shows; never contents (there are none to show: the bytes
-    # stay encrypted until the user opens the attachment).
     att_line = ""
     atts = [a for a in (msg.get("attachments") or [])
             if isinstance(a, dict)]
@@ -83,6 +94,31 @@ def format_message_notification(msg: dict) -> str:
             names += f", +{len(atts) - 5} more"
         att_line = f"\n\n📎 {len(atts)} attachment" \
                    f"{'s' if len(atts) != 1 else ''}: {names}"
+        msg_id = msg.get("id") or ""
+        hint_lines = []
+        for a in atts:
+            aname = str(a.get("name") or "file")
+            aid = a.get("id") or ""
+            hint_lines.append(
+                f"- {aname}: relay_download_attachment can fetch "
+                f"it again as a local file "
+                f"(message_id={msg_id!r}, attachment_id={aid!r}).")
+        if local_paths:
+            path_lines = []
+            for a in atts:
+                aid = a.get("id") or ""
+                local = local_paths.get(aid)
+                if local:
+                    path_lines.append(
+                        f"- {a.get('name') or 'file'}: {local} — "
+                        f"read this file to see it; do not search "
+                        f"the filesystem for it. "
+                        f"relay_download_attachment(message_id="
+                        f"{msg_id!r}, attachment_id={aid!r}) can "
+                        f"fetch it again.")
+            if path_lines:
+                att_line += "\nLocal copies:\n" + "\n".join(path_lines)
+        att_line += "\n" + "\n".join(hint_lines)
     return (
         f"[hermes-relay] New message from {name}:\n\n"
         f"{body}{att_line}\n\n"
@@ -218,8 +254,43 @@ class InboxNotifier:
                             target_key(target), exc)
             return False
 
+    def _message_text(self, msg: dict, target: dict,
+                      client=None) -> str:
+        """Notification text for one message on one target. Local
+        targets materialize ready attachments into the shared
+        media cache first so the injected turn carries a readable
+        local path per attachment; chat targets get names + the
+        download hint only, never local paths. A materialization
+        failure is logged and degrades to names + hint — the
+        notification still goes out."""
+        local_paths: dict[str, str] = {}
+        if client is not None and target_key(target) == "local":
+            msg_id = msg.get("id") or ""
+            for att in msg.get("attachments") or []:
+                if not isinstance(att, dict):
+                    continue
+                if att.get("state") != "ready" or not att.get("id"):
+                    continue
+                try:
+                    path = _ensure_media_file(client, msg_id, att)
+                except Exception as exc:
+                    self._log.warning(
+                        "relay notify: could not materialize "
+                        "attachment %s of message %s: %s",
+                        att.get("id"), msg_id, exc)
+                    continue
+                if path is None:
+                    self._log.warning(
+                        "relay notify: could not materialize "
+                        "attachment %s of message %s",
+                        att.get("id"), msg_id)
+                    continue
+                local_paths[str(att["id"])] = str(path)
+        return format_message_notification(
+            msg, local_paths=local_paths or None)
+
     def _poll_target(self, target: dict, unread: list[dict],
-                     present_ids: set[str]) -> int:
+                     present_ids: set[str], client=None) -> int:
         """One target's round. Returns accepted notifications; a
         refusal stops only this target's round."""
         key = target_key(target)
@@ -250,7 +321,7 @@ class InboxNotifier:
         # reads in conversation order.
         for msg in reversed(fresh):
             if not self._try_inject(
-                    format_message_notification(msg), target):
+                    self._message_text(msg, target, client), target):
                 break  # host refused — retry the rest next poll
             st.notified.add(msg["id"])
             sent += 1
@@ -285,7 +356,7 @@ class InboxNotifier:
                     continue
                 try:
                     sent += self._poll_target(target, unread,
-                                              present_ids)
+                                              present_ids, client=client)
                 except Exception as exc:  # one target must not starve
                     self._log.warning(  # the others
                         "relay notify: target %s round failed: %s",

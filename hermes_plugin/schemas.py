@@ -132,6 +132,16 @@ INBOX = _schema(
     "agents. Present each as '<name> sent a message: <body>'.",
     {"limit": {"type": "integer"}})
 
+DOWNLOAD_ATTACHMENT = _schema(
+    "relay_download_attachment",
+    "Fetch one attachment of one relay message as a readable local "
+    "file: decrypts it into the shared media cache (idempotent — "
+    "re-calling reuses the cached file) and returns JSON with "
+    "path, name, size, sha256, and mime. Read the returned path "
+    "to see the attachment; do not search the filesystem for it.",
+    {"message_id": _STR, "attachment_id": _STR},
+    ["message_id", "attachment_id"])
+
 MARK_READ = _schema(
     "relay_mark_read",
     "Mark the user's incoming hermes-relay messages as read. Read "
@@ -209,6 +219,7 @@ ALL = [
     ACCOUNT_INFO, MY_INVITE, ADD_CONTACT, LIST_CONTACTS, CONTACT_INFO,
     SET_PREFERRED_ADDRESS, SET_INVITE_ADDRESSES, RENAME_CONTACT,
     REMOVE_CONTACT, BLOCK_CONTACT, UNBLOCK_CONTACT, CONTACT_REQUESTS,
-    ACCEPT_REQUEST, DECLINE_REQUEST, SEND_MESSAGE, INBOX, MARK_READ,
+    ACCEPT_REQUEST, DECLINE_REQUEST, SEND_MESSAGE, INBOX,
+    DOWNLOAD_ATTACHMENT, MARK_READ,
     HISTORY, EXPORT_CHAT, GET_SETTINGS, UPDATE_SETTINGS,
 ]

@@ -8,9 +8,11 @@ refusals retry, state survives a reload.
 """
 
 import json
+from pathlib import Path
 
 import pytest
 
+from hermes_plugin.media_cache import _media_cache_path
 from hermes_plugin.notify import (
     InboxNotifier,
     format_message_notification,
@@ -210,3 +212,98 @@ def test_formatters_carry_sender_and_body_and_truncate():
     assert "…" in text and len(text) < 700
     summary = format_summary_notification([msg("m1"), msg("m2")])
     assert "2 unread relay messages" in summary
+
+
+PNG_BYTES = b"pngbytes"
+ATT = {"id": "a1", "name": "pic.png", "mime": "image/png",
+       "size": len(PNG_BYTES), "sha256": "abc123deadbeefcafe",
+       "state": "ready"}
+
+
+def msg_with_att(mid="m1"):
+    m = msg(mid, body="see attached")
+    m["attachments"] = [dict(ATT)]
+    return m
+
+
+class AttClient(FakeClient):
+    """FakeClient that can also decrypt one attachment."""
+
+    def __init__(self, messages=(), home=None, settings=None,
+                 fail=False):
+        super().__init__(messages, settings=settings)
+        self.home = Path(home)
+        self.decrypt_calls = []
+        self._fail = fail
+
+    def decrypt_attachment_to(self, msg_id, att_id, out):
+        self.decrypt_calls.append((msg_id, att_id))
+        if self._fail:
+            raise RuntimeError("decrypt boom")
+        Path(out).write_bytes(PNG_BYTES)
+        return {"name": ATT["name"], "mime": ATT["mime"],
+                "size": len(PNG_BYTES), "sha256": ATT["sha256"],
+                "path": str(out)}
+
+
+def test_local_target_materializes_attachment_with_path(state_path,
+                                                        tmp_path):
+    client = AttClient(home=tmp_path)
+    injector = Injector()
+    n = make_notifier(client, injector, state_path)
+    assert n.poll_once() == 0  # baseline (empty)
+    client.messages.append(msg_with_att())
+    assert n.poll_once() == 1
+    text = injector.calls[-1]
+    expected = str(_media_cache_path(client, ATT).resolve())
+    assert expected in text
+    assert Path(expected).read_bytes() == PNG_BYTES
+    assert client.decrypt_calls == [("m1", "a1")]
+    assert "read this file" in text
+    assert "do not search the filesystem" in text
+    assert "relay_download_attachment" in text
+
+
+def test_chat_target_has_hint_but_no_path_and_no_materialize(
+        state_path, tmp_path):
+    client = AttClient(
+        home=tmp_path,
+        settings={"notify_targets": [
+            {"type": "chat", "platform": "telegram",
+             "chat_id": "42"}]})
+    injector = Injector()
+    n = make_notifier(client, injector, state_path)
+    assert n.poll_once() == 0  # baseline (empty)
+    client.messages.append(msg_with_att())
+    assert n.poll_once() == 1
+    text = injector.calls[-1]
+    assert "pic.png" in text
+    assert "relay_download_attachment" in text
+    assert str(tmp_path) not in text
+    assert "/media/" not in text
+    assert client.decrypt_calls == []
+
+
+def test_local_materialization_failure_still_injects_hint(
+        state_path, tmp_path, caplog):
+    client = AttClient(home=tmp_path, fail=True)
+    injector = Injector()
+    n = make_notifier(client, injector, state_path)
+    assert n.poll_once() == 0
+    client.messages.append(msg_with_att())
+    assert n.poll_once() == 1  # still injected despite failure
+    text = injector.calls[-1]
+    assert "pic.png" in text
+    assert "relay_download_attachment" in text
+    assert str(tmp_path) not in text
+    assert "could not materialize" in caplog.text
+
+
+def test_summary_notification_does_not_materialize(state_path,
+                                                   tmp_path):
+    client = AttClient([msg_with_att()], home=tmp_path)
+    injector = Injector()
+    n = make_notifier(client, injector, state_path)
+    assert n.poll_once() == 1  # one baseline summary
+    assert "unread relay message" in injector.calls[0]
+    assert client.decrypt_calls == []
