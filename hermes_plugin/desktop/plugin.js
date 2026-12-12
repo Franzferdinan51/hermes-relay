@@ -26,9 +26,11 @@ const ID = 'hermes-relay'
 /** Direct URL of a plugin-API route on the gateway serving this page.
  * FALLBACK ONLY for media: browser-native loads (<img>, <video>, a
  * download click) cannot attach the host's auth header the way
- * ctx.rest does, so attachments normally arrive with a signed
- * media_url in the /state payload and AttachmentView prefers it;
- * this plain path is for older backends that don't mint one. */
+ * ctx.rest does, and the host gate admits a headerless request only
+ * via its own path-bound file tickets — so attachments normally
+ * arrive with a host file-ticket media_url in the /state payload
+ * and AttachmentView prefers it; this plain path is for older
+ * backends that don't mint one. */
 function apiUrl(path) {
   return `/api/plugins/hermes-relay${path}`
 }
@@ -95,10 +97,11 @@ function renderRich(text) {
 
 /** One attachment inside a thread message: inline image/video/audio
  * when it has arrived, a download chip for other types, a muted note
- * when the blob hasn't landed (or was collected). Media is served
- * decrypted by the plugin API; the src is the signed media_url from
- * the payload — a browser-native load can't send the host's auth
- * header, so the short-lived signature in the URL is its credential. */
+ * when the blob hasn't landed (or was collected). The src is the
+ * media_url from the payload — a host file-ticket URL the backend
+ * minted for the decrypted file, since a browser-native load can't
+ * send the host's auth header and the host gate honors only its own
+ * path-bound tickets as a URL credential. */
 function AttachmentView({ message, att }) {
   const url = att.media_url || apiUrl(`/attachment/${encodeURIComponent(message.id)}/${encodeURIComponent(att.id)}`)
   if (att.state !== 'ready') {

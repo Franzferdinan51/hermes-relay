@@ -172,21 +172,29 @@ hermes-relay send "John Doe" "watch this" --attach clip.mp4 --attach notes.pdf
 - **How the page loads media:** the Hermes host authenticates
   plugin-API calls with a session header that only its JSON channel
   (ctx.rest) can attach — a browser-native `<img>`/`<video>` load or
-  a download click can't send it, so a plain media URL would 401 in
-  the apps. Instead, the /state and thread payloads give each ready
-  attachment a **signed media URL**: an HMAC-SHA256 over (message
-  id, attachment id, expiry), keyed by a secret derived from your
-  own account keys, good for an hour (the page re-fetches every
-  ~10 s, so fresh URLs keep coming; the signing key itself never
-  appears in any payload). The media route accepts the host's
-  normal auth *or* a valid unexpired signature for exactly that
-  pair — anything else gets a generic 401. It's the host's own
-  path-bound file-ticket pattern scoped to this plugin, and it
-  stays inside the same local-machine trust boundary as the rest of
-  the page: a short-lived capability URL for your own browser, not
-  a new network surface. Composer uploads take the other sanctioned
-  door — ctx.rest's multipart upload channel, which carries the
-  host's auth.
+  a download click can't send it, and the host's gate admits a
+  headerless request only when it redeems one of the host's own
+  path-bound **file tickets** (the mechanism behind
+  `POST /api/files/ticket`). Tickets can only be minted for the
+  host's file routes, never for a plugin route — an earlier design
+  that signed the plugin's own media URLs was self-consistent but
+  the real gate rejected them before the plugin code ran. So the
+  plugin API, which runs inside the host process, uses the host's
+  door directly: for each ready attachment it decrypts the blob
+  into a media-cache file in your relay home and mints a host file
+  ticket for it, and the /state and thread payloads carry that
+  host URL as the attachment's `media_url`. Audio/video ride the
+  host's stream route (ticket good for an hour, Range-served);
+  images and other files ride its download route (ticket good for
+  60 s / 3 loads — the page re-fetches every ~10 s, and the plugin
+  re-mints well inside the TTL). The ticket is bound to exactly
+  that one file and dies with your profile; the media-cache
+  plaintext is swept once no live ticket can reference it. It
+  stays inside the same local-machine trust boundary as the rest
+  of the page: a short-lived capability URL for your own browser,
+  not a new network surface. Composer uploads take the other
+  sanctioned door — ctx.rest's multipart upload channel, which
+  carries the host's auth.
 
 ## Run the daemon at login (macOS)
 

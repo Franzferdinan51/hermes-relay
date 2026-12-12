@@ -10,8 +10,11 @@ CLI, the MCP server, and the daemon's own local API.
 # their field types however this file is imported.
 import hashlib
 import hmac
+import mimetypes
 import os
+import re
 import tempfile
+import threading
 import time
 import urllib.parse
 import uuid
@@ -60,28 +63,236 @@ def _call(fn, *args, **kwargs):
 
 
 # ---------------------------------------------------------------------------
-# Signed media URLs (presigned-URL pattern)
+# Media URLs for browser-native loads (host file tickets)
 #
-# The Hermes host authenticates plugin-API requests with a session
-# header that only its authenticated JSON channel (ctx.rest) can
-# attach — a browser-native <img>/<video>/<audio> load or a download
-# click cannot send it, so media needs its own credential. Each ready
-# attachment in a /state or /thread payload therefore carries a
-# media_url signed with HMAC-SHA256 over (msg_id, att_id, expiry),
-# keyed by a secret derived from the account's own key material
+# The Hermes host's gate (hermes_cli/web_server.py, auth_middleware)
+# admits an /api/* request only with the session-token header — which
+# only the authenticated JSON channel (ctx.rest) can attach — or with
+# a redeemed file ticket: _has_valid_query_token consults
+# web_server_file_tickets.redeem() for every path, before the
+# ?token= allowlist that names only /api/files/download.
+# PUBLIC_API_PATHS is a fixed host-side set, and tickets can only be
+# MINTED for the host's own file routes (the ticket module's ROUTES
+# binds "download" to /api/fs/download and "stream" to
+# /api/files/stream; mint() hard-codes the scope to those paths).
+# A plugin route can therefore never be admitted headerless. (Round 1
+# shipped HMAC-signed plugin URLs on a modeled gate; they are
+# self-consistent, but the real gate 401s them before the plugin
+# route ever runs — verified live 2026-12-12.)
+#
+# The sanctioned door is the host's own ticket system, used the way
+# the host's ticket endpoint uses it: this module runs inside the
+# host process, so for each ready attachment /state decrypts the
+# blob into a media-cache file in the account home, mints a
+# path-bound host file ticket for that file in-process, and hands
+# the page the host file URL. Streamable audio/video rides the
+# stream route (ticket TTL 1 h, unlimited redemptions, Range
+# serving, inline); everything else rides the download route
+# (ticket TTL 60 s, 3 redemptions — the page re-fetches state every
+# ~10 s and minted URLs are cached and re-minted well inside their
+# TTL). The FileAuthority mirrors the host ticket endpoint's own
+# construction — the session's profile home, plus the file's named
+# profile home when it has one — so a ticket dies with its owner.
+# Media-cache plaintext never outlives the longest ticket that can
+# reference it (see the sweep below).
+#
+# When the host ticket module is not importable (this file running
+# outside the host), media_url falls back to the signed plugin URL
+# further down, which still serves any caller the gate has already
+# admitted (the JSON channel, or another embedding's own auth).
+# ---------------------------------------------------------------------------
+
+#: Mirror of hermes_cli.web_routers.files
+#: ._STREAMABLE_MEDIA_EXTENSIONS: the host's stream route refuses
+#: (415) a ticketed file whose suffix is outside this set, so only
+#: these suffixes may ride it; everything else takes download.
+_STREAMABLE_EXTS = frozenset({
+    ".avi", ".flac", ".m4a", ".mkv", ".mov", ".mp3", ".mp4", ".ogg",
+    ".opus", ".wav", ".webm",
+})
+
+#: How long a minted ticket URL is handed out before re-minting.
+#: The host's budgets: stream tickets live 3600 s with unlimited
+#: redemptions; download tickets live 60 s with 3 redemptions.
+_TICKET_REUSE_SECS = {"stream": 600, "download": 45}
+
+#: A media-cache file is swept once it has been untouched for the
+#: longest ticket TTL (stream, 1 h): past that, no live ticket can
+#: still redeem it, so the plaintext has no reason to linger.
+_MEDIA_CACHE_MAX_AGE_SECS = 3600
+
+#: Cap on NEW tickets minted per payload decoration, so a first
+#: load over a huge inbox cannot churn the host's ticket store
+#: (1024 entries, evicted oldest-first). Cached reuses are free;
+#: anything past the cap gets the signed fallback URL this round
+#: and a ticket on a later one.
+_MAX_MINTS_PER_DECORATE = 32
+
+_ticket_cache: dict = {}
+_ticket_cache_lock = threading.Lock()
+_last_media_sweep = 0.0
+
+
+def _host_file_tickets():
+    """The host's file-ticket module, or None when this process is
+    not the Hermes host (unit tests, other embeddings)."""
+    try:
+        from hermes_cli import web_server_file_tickets
+    except Exception:
+        return None
+    return web_server_file_tickets
+
+
+def _profile_home() -> Path:
+    """The Hermes home of the profile this plugin serves — the
+    ticket authority's owner home, as the host's own ticket
+    endpoint captures it for the requesting session."""
+    try:
+        from hermes_constants import get_hermes_home
+        return Path(get_hermes_home())
+    except Exception:
+        return Path.home() / ".hermes"
+
+
+def _media_ext(att) -> str:
+    ext = Path(att.get("name") or "").suffix.lower()
+    if re.fullmatch(r"\.[a-z0-9]{1,10}", ext):
+        return ext
+    guessed = mimetypes.guess_extension(att.get("mime") or "") or ""
+    return guessed if re.fullmatch(r"\.[a-z0-9]{1,10}", guessed) \
+        else ""
+
+
+def _media_cache_path(client, att) -> Path:
+    safe_id = re.sub(r"[^A-Za-z0-9_-]", "-", str(att["id"]))
+    digest = str(att.get("sha256") or att.get("id") or "file")[:16]
+    return Path(client.home) / "media" / \
+        f"{safe_id}-{digest}{_media_ext(att)}"
+
+
+def _ensure_media_file(client, msg_id: str, att) -> Optional[Path]:
+    """The attachment decrypted into the media cache, or None when
+    it cannot be produced. The name is content-addressed and the
+    size is checked, so a ready file is decrypted exactly once;
+    reuse refreshes its mtime, which is the sweep's liveness
+    signal. Written owner-only via a temp file + atomic replace."""
+    dest = _media_cache_path(client, att)
+    try:
+        if dest.is_file() and (not att.get("size")
+                               or dest.stat().st_size == att["size"]):
+            os.utime(dest, None)
+            return dest.resolve()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=dest.parent, prefix=".dec-")
+        os.close(fd)
+        try:
+            client.decrypt_attachment_to(msg_id, att["id"], tmp)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, dest)
+        except Exception:
+            Path(tmp).unlink(missing_ok=True)
+            return None
+        return dest.resolve()
+    except OSError:
+        return None
+
+
+def _sweep_media_cache(client) -> None:
+    """Delete media-cache files no live ticket can still redeem
+    (untouched for the longest ticket TTL). Throttled; best-effort."""
+    global _last_media_sweep
+    now = time.time()
+    if now - _last_media_sweep < 60:
+        return
+    _last_media_sweep = now
+    try:
+        entries = list((Path(client.home) / "media").iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        try:
+            if entry.is_file() and now - entry.stat().st_mtime \
+                    > _MEDIA_CACHE_MAX_AGE_SECS:
+                entry.unlink()
+        except OSError:
+            pass
+
+
+def _ticket_media_url(client, msg, att, request,
+                      mint_budget) -> Optional[str]:
+    """A host file-ticket URL for one ready attachment, or None when
+    the host's ticket door is unavailable in this process. Mirrors
+    the host ticket endpoint: a FileAuthority over the decrypted
+    file (profile home + the file's named profile home), minted for
+    the requesting session's own credential when it presented one,
+    so the ticket redeems only while that credential is current."""
+    tickets = _host_file_tickets()
+    if tickets is None:
+        return None
+    target = _ensure_media_file(client, msg.get("id", ""), att)
+    if target is None:
+        return None
+    route = "stream" if target.suffix.lower() in _STREAMABLE_EXTS \
+        else "download"
+    key = (msg.get("id", ""), att["id"], route)
+    now = time.monotonic()
+    with _ticket_cache_lock:
+        cached = _ticket_cache.get(key)
+        if cached and now - cached[1] < _TICKET_REUSE_SECS[route]:
+            return cached[0]
+        if mint_budget[0] <= 0:
+            return None
+        mint_budget[0] -= 1
+    try:
+        homes = [_profile_home()]
+        try:
+            from hermes_constants import named_profile_home
+            target_home = named_profile_home(target)
+        except Exception:
+            # The named home only ever ADDS an owner to the
+            # authority; the profile home above is the load-bearing
+            # one, so an unavailable lookup degrades to it alone.
+            target_home = None
+        if target_home is not None \
+                and Path(target_home) not in homes:
+            homes.append(Path(target_home))
+        authority = tickets.FileAuthority(target, tuple(homes))
+        session_token = None
+        if request is not None:
+            try:
+                session_token = tickets.session_token_of(request)
+            except Exception:
+                session_token = None
+        ticket = tickets.mint(route, {"path": str(target)},
+                              authority=authority,
+                              session_token=session_token)
+    except Exception:
+        return None
+    url = (f"{tickets.ROUTES[route]}?"
+           f"{urllib.parse.urlencode({'path': str(target)})}"
+           f"&ticket={ticket}")
+    with _ticket_cache_lock:
+        _ticket_cache[key] = (url, now)
+    return url
+
+
+# ---------------------------------------------------------------------------
+# Signed media URLs (fallback for non-host embeddings)
+#
+# An HMAC-SHA256 over (msg_id, att_id, expiry), keyed by a secret
+# derived from the account's own key material
 # (RelayClient.media_signing_key) — the key itself never appears in
 # any payload. The /attachment route accepts the host's normal auth
 # (a request the host gate already admitted) OR a valid unexpired
-# signature for exactly that (msg_id, att_id) pair. This mirrors the
-# host's own path-bound file tickets (/api/files/ticket), scoped to
-# this plugin's route: tickets only cover the host's file routes, and
-# relay attachments exist as plaintext only after in-process
-# decryption, so the plugin mints its own.
+# signature for exactly that (msg_id, att_id) pair. Inside the real
+# host this is NOT what admits browser-native loads — the gate
+# rejects headerless plugin-route requests before the signature is
+# ever seen (see the ticket section above); it remains the fallback
+# for embeddings whose gate admits the request by other means.
 # ---------------------------------------------------------------------------
 
-#: One hour — long enough to watch a video the page just loaded
-#: (the host's own stream tickets use the same TTL); the page
-#: re-fetches state every ~10 s, so fresh URLs keep coming.
+#: One hour — the page re-fetches state every ~10 s, so fresh URLs
+#: keep coming either way.
 MEDIA_URL_TTL_SECS = 3600
 
 
@@ -116,15 +327,24 @@ def _media_sig_valid(client, msg_id: str, att_id: str,
     return hmac.compare_digest(expected, str(sig))
 
 
-def _decorate_media(messages, client) -> None:
+def _decorate_media(messages, client, request=None) -> None:
     """Give every ready attachment in a presented-message list a
-    signed media_url the page can hand straight to a browser-native
-    load. Missing blobs get none — there is nothing to serve."""
+    media_url the page can hand straight to a browser-native load:
+    a host file-ticket URL whenever the host's ticket door is
+    available (the normal case — this module runs inside the host),
+    else the signed plugin URL. Missing blobs get none — there is
+    nothing to serve."""
+    _sweep_media_cache(client)
+    mint_budget = [_MAX_MINTS_PER_DECORATE]
     for msg in messages or []:
         for att in msg.get("attachments") or []:
             if att.get("state") == "ready" and att.get("id"):
-                att["media_url"] = _signed_media_url(
-                    client, msg.get("id", ""), att["id"])
+                url = _ticket_media_url(client, msg, att, request,
+                                        mint_budget)
+                if url is None:
+                    url = _signed_media_url(
+                        client, msg.get("id", ""), att["id"])
+                att["media_url"] = url
 
 
 class SendBody(BaseModel):
@@ -184,7 +404,7 @@ def health() -> dict:
 
 
 @router.get("/state")
-def state() -> dict:
+def state(request: Request) -> dict:
     c = _client()
 
     def build():
@@ -199,31 +419,31 @@ def state() -> dict:
             "requests": c.list_requests(),
             "inbox": c.inbox_view(limit=200),
         }
-        _decorate_media(payload["inbox"], c)
+        _decorate_media(payload["inbox"], c, request)
         return payload
 
     return _call(build)
 
 
 @router.get("/inbox")
-def inbox() -> dict:
+def inbox(request: Request) -> dict:
     c = _client()
 
     def build():
         messages = c.inbox_view(limit=100)
-        _decorate_media(messages, c)
+        _decorate_media(messages, c, request)
         return {"messages": messages}
 
     return _call(build)
 
 
 @router.get("/thread/{sign_pub}")
-def thread(sign_pub: str) -> dict:
+def thread(sign_pub: str, request: Request) -> dict:
     c = _client()
 
     def build():
         data = c.thread(sign_pub)
-        _decorate_media(data.get("messages"), c)
+        _decorate_media(data.get("messages"), c, request)
         return data
 
     return _call(build)
