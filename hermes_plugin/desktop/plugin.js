@@ -150,13 +150,13 @@ function errText(error) {
 }
 
 const inputCls =
-  'w-full rounded-xl border border-(--ui-stroke-secondary) bg-white/5 px-3 py-2 text-sm text-foreground shadow-inner placeholder:text-(--ui-text-tertiary) focus:border-(--ui-text-tertiary) focus:outline-none'
+  'w-full rounded-xl border border-transparent bg-white/[0.06] px-3 py-2 text-sm text-foreground shadow-inner placeholder:text-(--ui-text-tertiary) focus:border-(--ui-text-tertiary) focus:outline-none'
 const btnCls =
   'inline-flex items-center gap-1 rounded-full border border-(--ui-stroke-secondary) px-3 py-1 text-xs transition hover:bg-(--chrome-action-hover)'
 const sectionTitleCls = 'text-xs font-semibold uppercase tracking-wide text-(--ui-text-tertiary)'
 const fieldCls =
-  'w-full rounded-2xl border border-(--ui-stroke-secondary) bg-white/5 px-3.5 py-2.5 text-sm text-foreground shadow-inner placeholder:text-(--ui-text-tertiary) focus:border-(--ui-text-tertiary) focus:outline-none'
-const cardCls = 'flex flex-col gap-2.5 rounded-2xl border border-(--ui-stroke-secondary) bg-white/[0.02] p-4 shadow-sm'
+  'w-full rounded-2xl border border-transparent bg-white/[0.06] px-3.5 py-2.5 text-sm text-foreground shadow-inner placeholder:text-(--ui-text-tertiary) focus:border-(--ui-text-tertiary) focus:outline-none'
+const cardCls = 'flex flex-col gap-2.5 rounded-2xl border border-transparent bg-white/[0.03] p-4 shadow-sm'
 const fieldLabelCls = 'text-xs font-medium text-(--ui-text-secondary)'
 const primaryBtnCls =
   'inline-flex items-center gap-1 rounded-full bg-foreground px-4 py-1.5 text-xs font-medium text-background transition hover:opacity-90'
@@ -166,7 +166,7 @@ const idLineCls = 'font-mono text-[11px] text-(--ui-text-tertiary)'
 // full-width hairline boxes (hard on the eyes, no sense of who said
 // what at a glance).
 const threadPanelCls =
-  'flex flex-col gap-2.5 rounded-2xl border border-(--ui-stroke-secondary) bg-white/[0.02] p-3.5 shadow-sm'
+  'flex flex-col gap-2.5 rounded-2xl bg-white/[0.02] p-3.5'
 const bubbleInCls =
   'max-w-[85%] self-start rounded-2xl rounded-bl-md bg-white/[0.07] px-3.5 py-2.5 shadow-sm'
 const bubbleOutCls =
