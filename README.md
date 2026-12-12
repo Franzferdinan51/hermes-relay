@@ -9,8 +9,11 @@ message: …"*. Like Telegram, except the agent layer is the relay.
 
 - **Decentralized.** No central server, no hosted component, nothing
   of ours to sign up for. Each user runs a tiny relay daemon on their
-  own PC. You add people by **Relay ID** (below) — nobody hands out an
-  IP address — or by invite token, the fallback that always works.
+  own PC. You add people by **invite token** — the proven path, nobody
+  hands out an IP address — or by **Relay ID** (below), which is
+  best-effort today: DHT discovery is implemented but live publishing
+  is currently broken (see the discovery section for the honest
+  status).
 - **Local accounts.** Identity, contacts, and messages live only on your
   PC. Nothing is transferred anywhere except the messages themselves,
   peer to peer.
@@ -106,9 +109,10 @@ hermes-relay inbox
 for the honest limits): share your ID (`hermes-relay account` shows it:
 `hr_XXXX-XXXX-...`, 82 chars), then the other side runs
 `hermes-relay contacts add --id hr_...their-id... --intro "hi"`.
-If the DHT record hasn't propagated yet this **queues** and the daemon
-retries — it is not instant, and on a LAN/localhost test it may never
-resolve; use the invite flow there.
+Be aware: live DHT publishing is currently broken (see the discovery
+section), so an add by ID will most likely **queue** and keep retrying
+without resolving. Use the invite flow when you actually need the add
+to land.
 
 **Try the whole thing on one machine** (two accounts, two terminals):
 give each its own home and port — terminal A:
@@ -164,17 +168,26 @@ another user needs to add you:
 hermes-relay contacts add --id hr_ABCD-EFGH-... --intro "hi, it's me"
 ```
 
-While your daemon runs, it publishes a **dual-signed endpoint record**
-(your public keys + your chosen addresses + an expiry) to the public
-**Mainline DHT** (the BitTorrent Kademlia network — public
-decentralized infrastructure; no server of ours, no registry, no
-account) and refreshes it every 10 minutes. Adding by ID fetches the
-record, verifies **both** signatures and that the record's keys hash
-to exactly the commitment inside the ID, and only then sends the
-ordinary contact request to the resolved addresses. A record for
-different keys can never resolve for your ID. If the DHT is
-unreachable or the record isn't there yet, the add is queued and your
-daemon retries — and the invite flow below still works, unchanged.
+While your daemon runs, it **attempts** to publish a **dual-signed
+endpoint record** (your public keys + your chosen addresses + an
+expiry) to the public **Mainline DHT** (the BitTorrent Kademlia
+network — public decentralized infrastructure; no server of ours, no
+registry, no account), refreshing every 10 minutes. Adding by ID
+fetches the record, verifies **both** signatures and that the record's
+keys hash to exactly the commitment inside the ID, and only then sends
+the ordinary contact request to the resolved addresses. A record for
+different keys can never resolve for your ID.
+
+**Honest status (2026-12-12): live DHT publishing is currently
+broken, so treat add-by-ID as best-effort and unproven.** In staged
+live tests the publish never completes: the lookup walk ends with
+zero write tokens from the closest nodes, so the record is never
+actually stored and lookups find nothing (the failure is pinpointed
+in ROADMAP.md, with the fix direction). Until that is fixed, the
+**invite flow below is the reliable way to add people** — it always
+works. If a record ever does resolve, the verification above applies
+exactly as described, and an unresolvable add queues and retries in
+the background.
 
 **What DHT discovery does NOT do — plainly:**
 
@@ -297,7 +310,11 @@ environment (`pip install -e .` from a clone there — not on PyPI yet), then en
 - **A settings form** in Hermes' Settings → Plugins (display name,
   advertised addresses, daemon bind/port, retry interval) — the same
   settings the CLI (`config`), MCP (`get_settings`/`update_settings`),
-  and pages edit. One settings surface, four doors.
+  and pages edit. The relay account is the single source of truth; the
+  Hermes form syncs with it when the plugin loads, so edits made there
+  apply on the next load, and a field can't be reset *to* its default
+  from that form (use the CLI, MCP, or the desktop page for that —
+  those edit the account directly).
 - **A page in the Hermes desktop app**: copy
   `hermes_plugin/desktop/plugin.js` to
   `<hermes home>/desktop-plugins/hermes-relay/plugin.js`, then
@@ -423,6 +440,15 @@ backup tool: a passphrase should never travel through tool-call logs.
   boundary; there is no passphrase layer in v1 (also on the roadmap).
 - **Availability.** A peer can simply be offline; store-and-forward
   retries, but nothing can force delivery.
+- **The daemon does not survive a reboot by itself.** It runs at login
+  only once you install the packaged service (the macOS LaunchAgent in
+  `packaging/macos/`, or a scheduled task on Windows). Until then,
+  restarting your machine stops your daemon until you start it again.
+- **Proxy environment variables apply to peer traffic.** Peer delivery
+  uses Python's urllib, which honors `http_proxy`/`https_proxy`:
+  on a machine with a proxy configured, traffic to advertised
+  addresses outside `no_proxy` may route through that proxy instead of
+  going direct.
 
 ### Crypto implementation notes
 
@@ -433,7 +459,7 @@ backup tool: a passphrase should never travel through tool-call logs.
   pure-Python **kyber-py / dilithium-py** pair is a supported fallback
   backend; message rates make pure-Python speed a non-issue, and the
   backend is hidden behind `hermes_relay/pq.py`.
-- Invites get bigger with PQ keys: a v1 invite is ~4.5 KB of base64url
+- Invites get bigger with PQ keys: a v1 invite is ~5.9 KB of base64url
   (ML-KEM pk 1184 B + ML-DSA pk 1952 B dominate). Still one
   copy-pasteable string; chunking/QR is a roadmap nicety.
 
