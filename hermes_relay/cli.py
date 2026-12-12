@@ -612,7 +612,24 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _utf8_streams() -> None:
+    """Make CLI output survive legacy console encodings.
+
+    Windows consoles default to cp1252, which cannot encode characters
+    the CLI prints (the → in send confirmations, emoji in message
+    bodies) — printing one crashed the command AFTER the work had
+    already happened. Reconfigure stdout/stderr to UTF-8 with a
+    replacement fallback; a no-op where streams don't support it.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
 def main(argv=None) -> int:
+    _utf8_streams()
     parser = build_parser()
     args = parser.parse_args(argv)
     # contacts rename/remove/block reuse positional slots; normalize here.
