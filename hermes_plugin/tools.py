@@ -146,7 +146,12 @@ def update_settings(args, **kwargs):
     return _run(lambda c: c.update_settings(
         name=args.get("name"), addresses=args.get("addresses"),
         bind=args.get("bind"), port=args.get("port"),
-        flush_interval_secs=args.get("flush_interval_secs")))
+        flush_interval_secs=args.get("flush_interval_secs"),
+        notify=args.get("notify"),
+        notify_poll_secs=args.get("notify_poll_secs"),
+        notify_platform=args.get("notify_platform"),
+        notify_chat_id=args.get("notify_chat_id"),
+        notify_user_id=args.get("notify_user_id")))
 
 
 HANDLERS = {

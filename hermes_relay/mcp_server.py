@@ -156,7 +156,12 @@ TOOLS = [
            "port": {"type": "integer"},
            "flush_interval_secs": {"type": "integer"},
            "discovery": {"type": "string", "enum": ["on", "off"]},
-           "discovery_interval_secs": {"type": "integer"}}),
+           "discovery_interval_secs": {"type": "integer"},
+           "notify": {"type": "string", "enum": ["on", "off"]},
+           "notify_poll_secs": {"type": "integer"},
+           "notify_platform": {"type": "string"},
+           "notify_chat_id": {"type": "string"},
+           "notify_user_id": {"type": "string"}}),
     _tool("delete_account",
           "Permanently delete the hermes-relay account: keys, contacts "
           "and all messages are wiped. Requires confirm=true.",
@@ -239,7 +244,12 @@ class RelayMCPServer:
                 flush_interval_secs=args.get("flush_interval_secs"),
                 discovery=args.get("discovery"),
                 discovery_interval_secs=args.get(
-                    "discovery_interval_secs"))
+                    "discovery_interval_secs"),
+                notify=args.get("notify"),
+                notify_poll_secs=args.get("notify_poll_secs"),
+                notify_platform=args.get("notify_platform"),
+                notify_chat_id=args.get("notify_chat_id"),
+                notify_user_id=args.get("notify_user_id"))
         if name == "delete_account":
             if args.get("confirm") is not True:
                 raise RelayError("delete_account requires confirm=true")

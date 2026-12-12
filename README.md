@@ -268,6 +268,30 @@ environment (`pip install -e .` from a clone there — not on PyPI yet), then en
   the plugin's own API routes (`hermes_plugin/dashboard/plugin_api.py`).
   For non-desktop users, the daemon serves the same page itself at
   `http://127.0.0.1:<port>/` (loopback only).
+- **Arrival notifications**: a watcher in the plugin polls your inbox
+  (a local store read — a stopped daemon just means nothing new
+  lands) and, when a message arrives, asks Hermes to surface it via
+  `PluginContext.inject_message`, the host's plugin-triggered-turn
+  API. The note becomes a turn in your open local session and your
+  agent tells you — sender name + the message — instead of the
+  message sitting silently on the Relay page. Each message notifies
+  exactly once (state persists across restarts in
+  `notify-state.json` in the relay home); mail already unread at
+  first start produces a single summary, not a storm; anything you
+  read anywhere is never notified.
+
+  One host opt-in is required, enforced by Hermes itself: add
+  `allow_gateway_injection: true` under
+  `plugins.entries.hermes-relay` in your Hermes profile config
+  (`~/.hermes/config.yaml`), then restart Hermes. Without it the
+  host refuses the injection and the watcher keeps retrying quietly
+  at poll cadence. Control it with the relay settings (CLI
+  `hermes-relay config`, MCP/plugin `update_settings`):
+  `notify` (`on`/`off`, default on), `notify_poll_secs` (default 30,
+  minimum 10), and — if you want notifications injected into a
+  messaging chat (e.g. your Telegram DM with your agent) instead of
+  the open local session — `notify_platform` + `notify_chat_id`
+  (optionally `notify_user_id`).
 
 ## Security
 

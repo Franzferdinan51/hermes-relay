@@ -133,12 +133,19 @@ class RelayClient:
             "discovery": self.keyfile.get("discovery", "on"),
             "discovery_interval_secs": self.keyfile.get(
                 "discovery_interval_secs", 600),
+            "notify": self.keyfile.get("notify", "on"),
+            "notify_poll_secs": self.keyfile.get("notify_poll_secs", 30),
+            "notify_platform": self.keyfile.get("notify_platform", ""),
+            "notify_chat_id": self.keyfile.get("notify_chat_id", ""),
+            "notify_user_id": self.keyfile.get("notify_user_id", ""),
             "home": str(self.home),
         }
 
     def update_settings(self, *, name=None, addresses=None, bind=None,
                         port=None, flush_interval_secs=None, discovery=None,
-                        discovery_interval_secs=None) -> dict:
+                        discovery_interval_secs=None, notify=None,
+                        notify_poll_secs=None, notify_platform=None,
+                        notify_chat_id=None, notify_user_id=None) -> dict:
         fields = {}
         if name is not None:
             fields["name"] = name
@@ -160,6 +167,18 @@ class RelayClient:
         if discovery_interval_secs is not None:
             fields["discovery_interval_secs"] = max(
                 60, int(discovery_interval_secs))
+        if notify is not None:
+            if notify not in ("on", "off"):
+                raise RelayError("notify must be 'on' or 'off'")
+            fields["notify"] = notify
+        if notify_poll_secs is not None:
+            fields["notify_poll_secs"] = max(10, int(notify_poll_secs))
+        if notify_platform is not None:
+            fields["notify_platform"] = str(notify_platform).strip()
+        if notify_chat_id is not None:
+            fields["notify_chat_id"] = str(notify_chat_id).strip()
+        if notify_user_id is not None:
+            fields["notify_user_id"] = str(notify_user_id).strip()
         if fields:
             self.keyfile = update_keyfile_at(self.home, **fields)
             if name is not None:

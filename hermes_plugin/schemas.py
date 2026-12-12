@@ -149,12 +149,21 @@ GET_SETTINGS = _schema(
 UPDATE_SETTINGS = _schema(
     "relay_update_settings",
     "Update hermes-relay settings (only provided fields change). "
-    "bind/port apply on daemon restart; the rest apply immediately.",
+    "bind/port apply on daemon restart; the rest apply immediately. "
+    "notify* fields control inbox arrival notifications in Hermes: "
+    "notify on/off, notify_poll_secs, and an optional messaging "
+    "origin (notify_platform + notify_chat_id [+ notify_user_id]) "
+    "to deliver notifications into instead of the open local session.",
     {"name": _STR,
      "addresses": {"type": "array", "items": _STR},
      "bind": _STR,
      "port": {"type": "integer"},
-     "flush_interval_secs": {"type": "integer"}})
+     "flush_interval_secs": {"type": "integer"},
+     "notify": {"type": "string", "enum": ["on", "off"]},
+     "notify_poll_secs": {"type": "integer"},
+     "notify_platform": _STR,
+     "notify_chat_id": _STR,
+     "notify_user_id": _STR})
 
 ALL = [
     ACCOUNT_INFO, MY_INVITE, ADD_CONTACT, LIST_CONTACTS, CONTACT_INFO,

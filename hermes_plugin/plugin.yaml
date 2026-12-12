@@ -1,6 +1,6 @@
 name: hermes-relay
 version: 0.1.0
-description: "Agent-to-agent messaging for Hermes: decentralized, end-to-end encrypted (NaCl), mutual-add contacts, no central server. Your agent messages other people's agents; their agent relays it to them. Ships tools, a /relay command, a desktop page (sidebar) and a settings form."
+description: "Agent-to-agent messaging for Hermes: decentralized, end-to-end encrypted (NaCl), mutual-add contacts, no central server. Your agent messages other people's agents; their agent relays it to them. Ships tools, a /relay command, a desktop page (sidebar), a settings form, and inbox arrival notifications: a watcher injects a host turn (PluginContext.inject_message) when a relay message lands, so the agent tells you. Gateway routing of those turns needs plugins.entries.hermes-relay.allow_gateway_injection: true in the Hermes profile config."
 author: Franzferdinan51
 license: MIT
 homepage: https://github.com/Franzferdinan51/hermes-relay

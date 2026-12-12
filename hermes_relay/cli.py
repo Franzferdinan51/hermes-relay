@@ -114,6 +114,16 @@ def cmd_config(args):
         changed = True
     if args.flush_interval:
         fields["flush_interval_secs"] = args.flush_interval
+    if args.notify:
+        fields["notify"] = args.notify
+    if args.notify_poll_secs:
+        fields["notify_poll_secs"] = max(10, args.notify_poll_secs)
+    if args.notify_platform is not None:
+        fields["notify_platform"] = args.notify_platform
+    if args.notify_chat_id is not None:
+        fields["notify_chat_id"] = args.notify_chat_id
+    if args.notify_user_id is not None:
+        fields["notify_user_id"] = args.notify_user_id
     if changed:
         if not addrs:
             raise RelayError("invite must advertise at least one address")
@@ -121,7 +131,12 @@ def cmd_config(args):
     if not fields:
         _print({"name": data.get("name"), "addresses": addresses_of(data),
                 "port": data.get("port"), "bind": data.get("bind"),
-                "flush_interval_secs": data.get("flush_interval_secs", 20)},
+                "flush_interval_secs": data.get("flush_interval_secs", 20),
+                "notify": data.get("notify", "on"),
+                "notify_poll_secs": data.get("notify_poll_secs", 30),
+                "notify_platform": data.get("notify_platform", ""),
+                "notify_chat_id": data.get("notify_chat_id", ""),
+                "notify_user_id": data.get("notify_user_id", "")},
                args.json)
         return 0
     update_keyfile_at(home, **fields)
@@ -545,6 +560,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--bind")
     p.add_argument("--flush-interval", type=int, metavar="SECS",
                    help="store-and-forward outbox retry interval")
+    p.add_argument("--notify", choices=["on", "off"],
+                   help="Hermes inbox arrival notifications")
+    p.add_argument("--notify-poll-secs", type=int, metavar="SECS",
+                   help="notification watcher poll interval (>=10)")
+    p.add_argument("--notify-platform", metavar="PLATFORM",
+                   help="deliver notifications to this messaging "
+                        "platform (with --notify-chat-id) instead of "
+                        "the open local session")
+    p.add_argument("--notify-chat-id", metavar="ID",
+                   help="chat id for --notify-platform")
+    p.add_argument("--notify-user-id", metavar="ID",
+                   help="optional user id for the notify origin")
     p.set_defaults(fn=cmd_config)
 
     p = sub.add_parser("daemon", help="control the relay daemon")
