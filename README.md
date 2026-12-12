@@ -74,6 +74,12 @@ hermes-relay init --name "Your Name" --address 192.168.1.20:8799 --bind 0.0.0.0
 hermes-relay daemon start
 ```
 
+Note on `--address`: `--address` is the address you ADVERTISE to
+peers — it goes into your invites and discovery records, so use an
+address peers can actually reach you at. The daemon's listen socket
+is configured separately with `--bind` and `--port` (see
+`hermes-relay config`).
+
 **First message — the invite flow (always works, ~2 minutes).** The
 Relay-ID flow in the next section needs DHT discovery, which can take
 minutes to publish/propagate; the invite is the reliable first run:
@@ -113,6 +119,38 @@ give each its own home and port — terminal A:
 
 Data lives in `~/.hermes-relay` (override with `HERMES_RELAY_HOME`,
 or pass `--home DIR` before the subcommand on any call).
+
+## Run the daemon at login (macOS)
+
+`hermes-relay daemon start` runs the daemon by hand, so a reboot
+stops it. On macOS, `packaging/macos/` provides a user LaunchAgent
+that keeps it alive across logons:
+
+- `packaging/macos/install-service.sh` renders the LaunchAgent
+  template (`com.hermes-relay.daemon.plist.tmpl`) into
+  `~/Library/LaunchAgents/` with your interpreter and relay home,
+  validates it, and loads it with `launchctl bootstrap`. It is safe
+  to re-run.
+- `packaging/macos/uninstall-service.sh` unloads the service with
+  `launchctl bootout` and removes the plist; it does not touch your
+  relay home or any account data.
+
+```bash
+packaging/macos/install-service.sh
+packaging/macos/uninstall-service.sh   # when you want it gone
+```
+
+launchd runs `python -m hermes_relay.daemon` in the foreground (the
+same `serve_forever()` loop `daemon start` launches) at login, and
+restarts it if it crashes. Check status with
+`launchctl print gui/$(id -u)/com.hermes-relay.daemon`; output and
+errors go to `$HERMES_RELAY_HOME/daemon.launchd.log`
+(`~/.hermes-relay/daemon.launchd.log` by default).
+
+**Caution:** while the service is installed, manage it with
+`launchctl` — do not also run `hermes-relay daemon start`. The
+service owns the listen port, and `daemon status` will not see the
+launchd-managed process because it does not write the CLI pidfile.
 
 ## Relay ID + discovery — never hand out your IP
 
