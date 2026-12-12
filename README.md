@@ -9,11 +9,10 @@ message: …"*. Like Telegram, except the agent layer is the relay.
 
 - **Decentralized.** No central server, no hosted component, nothing
   of ours to sign up for. Each user runs a tiny relay daemon on their
-  own PC. You add people by **invite token** — the proven path, nobody
-  hands out an IP address — or by **Relay ID** (below), which is
-  best-effort today: DHT discovery is implemented but live publishing
-  is currently broken (see the discovery section for the honest
-  status).
+  own PC. You add people by **invite token** — nobody hands out an
+  IP address — or by **Relay ID** (below). Both paths are proven
+  live as of 2026-12-12; the invite is instant, the Relay ID takes
+  minutes (see the discovery section for the honest status).
 - **Local accounts.** Identity, contacts, and messages live only on your
   PC. Nothing is transferred anywhere except the messages themselves,
   peer to peer.
@@ -109,10 +108,10 @@ hermes-relay inbox
 for the honest limits): share your ID (`hermes-relay account` shows it:
 `hr_XXXX-XXXX-...`, 82 chars), then the other side runs
 `hermes-relay contacts add --id hr_...their-id... --intro "hi"`.
-Be aware: live DHT publishing is currently broken (see the discovery
-section), so an add by ID will most likely **queue** and keep retrying
-without resolving. Use the invite flow when you actually need the add
-to land.
+Be aware: DHT resolution takes minutes, not seconds (see the
+discovery section), and if the record isn't resolvable yet the add
+**queues** and the daemon keeps retrying in the background. Use the
+invite flow when you need the add to land immediately.
 
 **Try the whole thing on one machine** (two accounts, two terminals):
 give each its own home and port — terminal A:
@@ -226,16 +225,21 @@ keys hash to exactly the commitment inside the ID, and only then sends
 the ordinary contact request to the resolved addresses. A record for
 different keys can never resolve for your ID.
 
-**Honest status (2026-12-12): live DHT publishing is currently
-broken, so treat add-by-ID as best-effort and unproven.** In staged
-live tests the publish never completes: the lookup walk ends with
-zero write tokens from the closest nodes, so the record is never
-actually stored and lookups find nothing (the failure is pinpointed
-in ROADMAP.md, with the fix direction). Until that is fixed, the
-**invite flow below is the reliable way to add people** — it always
-works. If a record ever does resolve, the verification above applies
-exactly as described, and an unresolvable add queues and retries in
-the background.
+**Honest status (2026-12-12): live DHT discovery works — and it is
+slow.** After a day in which publishing silently stored nothing (the
+put stage never harvested write tokens; the walk also stopped at
+dead routing-table entries — postmortem in ROADMAP.md), the client
+was fixed and re-proven on the real network the same day: a staged
+publish → fresh-client resolve → signature-verified card round-trip
+passed, and two throwaway accounts completed the full loop — daemon
+publish, add by Relay ID only, contact request, accept, delivered
+message. What "works" means in practice: a fresh record took ~3
+minutes to become resolvable and a full add-by-ID a few minutes more.
+Records live 1 hour and are refreshed every 10 minutes, the DHT is
+public infrastructure nobody operates for us (a network that blocks
+UDP or DHT traffic breaks it, and then the add queues and retries in
+the background), and the **invite flow below remains the fast,
+always-in-your-control way to add people**.
 
 **What DHT discovery does NOT do — plainly:**
 

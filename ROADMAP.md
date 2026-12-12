@@ -130,6 +130,29 @@ first so the history is visible.
         live add-by-ID over the real Mainline DHT is **unproven —
         treat discovery as best-effort and the invite flow as the
         reliable path.**
+        **Third attempt 2026-12-12 (fix landed, same day): PROVEN.**
+        The fix followed the recorded direction and found one more
+        root cause on the way: (1) `_put` now harvests a fresh token
+        from every tokenless finalist (parallel direct `get`s) right
+        before putting; (2) bootstrap seeds resolve A records
+        explicitly; (3) the walk converges — but on the closest nodes
+        that **responded**, not merely those queried: live probing
+        showed the first convergence version still stored chunks on
+        almost nobody, because around unpopular targets the closest
+        routing-table entries are disproportionately dead, and the
+        few puts that landed were replicated too thinly for a fresh
+        walk to find. Dead candidates are now skipped over and walk
+        results are ordered responders-first; alpha is 5 and
+        immutable gets early-exit on the first value. Live results
+        from the author's Mac: `scripts/dht_smoke.py` passes end to
+        end (publish → fresh-client resolve → verified card, 206 s),
+        and a two-account drill completed the full loop — daemon
+        publish, record resolvable from a fresh client at ~194 s,
+        add by Relay ID only (`via: dht`), request, accept, delivered
+        message (~300 s wall clock for the whole drill). Discovery
+        is therefore **proven live but slow** (minutes, not seconds);
+        this watch item stays open for periodic re-confirmation, and
+        the invite flow remains the fast path.
 
 ### Forward secrecy via one-time prekeys (PQXDH-style)
 - **What:** contacts exchange batches of signed one-time prekeys
