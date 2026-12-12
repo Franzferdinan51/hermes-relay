@@ -163,6 +163,34 @@ first so the history is visible.
         this watch item stays open for periodic re-confirmation, and
         the invite flow remains the fast path.
 
+### Chat-target notifications silently fail for chats the bot has never served (found live 2026-12-12)
+- **What:** a `chat` notify target (e.g. Telegram home channel) whose
+  chat has **no committed human session** on the gateway can never
+  receive a notification: the host admits the injection at schedule
+  time (`inject_message` returns True) but the dispatch-time
+  authorization re-check denies it ("denied by current gateway
+  authorization" / "was not routed" in gateway.log) — a plugin can
+  continue a chat, not open one. The notifier therefore marks the
+  message notified for that target and it is never retried, while
+  the owner's app (local target) works fine, so the failure is
+  invisible. Proven live: injections into a chat WITH a session
+  were admitted; into the session-less home chat, denied every
+  time. The user's actual remedy is one line — DM your bot once —
+  but today nothing tells them that.
+- **Fix direction:** before marking a chat target notified, check
+  the gateway's session store for a committed session for that
+  chat (the `local_sessions.py` routing-store read, keyed by
+  platform/chat). No session → do NOT mark notified (so it lands
+  once the user messages the bot), and surface a one-time warning
+  to the owner via the local target ("Telegram alerts are waiting:
+  message your bot once to enable them"). Regression test: a chat
+  target with no session stays un-notified across polls and
+  delivers after a session appears.
+- **Related wart (same investigation):** the watcher snapshots
+  `notify_targets` at start; settings edits only take effect on a
+  gateway restart. Re-read targets per poll (cheap store read) or
+  document the restart requirement in the settings UI.
+
 ### Forward secrecy via one-time prekeys (PQXDH-style)
 - **What:** contacts exchange batches of signed one-time prekeys
   (X25519 + ML-KEM) via a new protocol object; each message consumes
