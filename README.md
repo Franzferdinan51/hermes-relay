@@ -167,8 +167,12 @@ hermes-relay send "John Doe" "watch this" --attach clip.mp4 --attach notes.pdf
   [links](…)) — escaped first, no raw HTML ever. `inbox`/`history`
   list attachment names; `export --attachments DIR` writes the
   decrypted files next to the chat export. Arrival notifications
-  mention attachments ("📎 2 attachments: clip.mp4, notes.pdf")
-  without previews beyond the message text itself.
+  mention attachments ("📎 2 attachments: clip.mp4, notes.pdf");
+  for a `local` notification target the watcher also decrypts each
+  ready attachment into the media cache and puts its local path in
+  the notification, so your agent can open the file directly
+  instead of hunting for it. Agents can fetch any attachment on
+  demand with `relay_download_attachment` (below).
 - **How the page loads media:** the Hermes host authenticates
   plugin-API calls with a session header that only its JSON channel
   (ctx.rest) can attach — a browser-native `<img>`/`<video>` load or
@@ -183,7 +187,12 @@ hermes-relay send "John Doe" "watch this" --attach clip.mp4 --attach notes.pdf
   door directly: for each ready attachment it decrypts the blob
   into a media-cache file in your relay home and mints a host file
   ticket for it, and the /state and thread payloads carry that
-  host URL as the attachment's `media_url`. Audio/video ride the
+  host URL as the attachment's `media_url`. The URL is **absolute**
+  (the scheme + host of the request that served the payload): the
+  desktop app's renderer is a `file://` document, so a relative
+  URL would resolve against the filesystem and never be requested
+  at all — that exact failure shipped once and rendered as a
+  broken-image icon while every server-side check passed. Audio/video ride the
   host's stream route (ticket good for an hour, Range-served);
   images and other files ride its download route (ticket good for
   60 s / 3 loads — the page re-fetches every ~10 s, and the plugin
@@ -361,7 +370,7 @@ Tools mirroring the CLI, so any MCP-capable agent can use the relay:
 `list_blocked`, `add_contact`, `add_contact_by_id`, `contact_requests`,
 `accept_request`,
 `decline_request`, `send_message`, `inbox`, `relay_mark_read`,
-`history`, `export_chat`,
+`relay_download_attachment`, `history`, `export_chat`,
 `get_settings`, `update_settings`, `delete_account`.
 
 Example MCP client config:
@@ -426,7 +435,11 @@ environment (`pip install -e .` from a clone there — not on PyPI yet), then en
   so messages an agent already handled stop counting as unread and
   are never announced. Marking read is **local-only bookkeeping**:
   it changes nothing on the wire and sends no read receipt — the
-  sender is never told.
+  sender is never told. Agents can also materialize an attachment
+  themselves: `relay_download_attachment` (MCP / Hermes plugin
+  tool) decrypts one attachment of one message into the media
+  cache and returns its local path plus name/size/SHA-256 —
+  idempotent, so re-calls reuse the cached file.
 
   **You pick where notifications go** — `notify_targets`, a list in
   the relay settings, and *every* target fires: `{"type": "local"}`
@@ -580,8 +593,9 @@ our forward-secrecy roadmap item.
 ## Roadmap
 
 See [ROADMAP.md](ROADMAP.md) — concrete, separately-grabbable work
-items: forward secrecy via prekeys, group messaging, attachments, and
-key backup/recovery, among others. The transport layer is a clean
+items: forward secrecy via prekeys, group messaging, and invite
+ergonomics, among others. (Attachments and key backup/recovery
+were on this list and shipped 2026-12-12.) The transport layer is a clean
 pluggable interface (`hermes_relay/transport.py`), so new transports
 can slot in without touching crypto, contacts, or the interfaces. A
 Bluetooth mesh transport was considered and **dropped** (2026-12-11):

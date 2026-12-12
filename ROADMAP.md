@@ -33,7 +33,16 @@ first so the history is visible.
 
 ## Next — grabbable items
 
-### BUG (found live 2026-12-12): message bodies render "(undecryptable message)" in the Hermes desktop app only
+### BUG — FIXED 2026-12-12: message bodies render "(undecryptable message)" in the Hermes desktop app only
+- **Root cause (found ~10:20 ET, verified on the owner's screen):**
+  the desktop app's plugin API calls are served by the gateway's
+  embedded web server, whose imports resolve from the Hermes
+  **profile-environment venv** — and that venv had no post-quantum
+  backend, so `pq.py` raised inside decrypt and the client silently
+  returned None. Fix: `uv pip install pqcrypto` into that venv.
+  (If Hermes ever rebuilds the profile env, pqcrypto must be
+  reinstalled there.) The gateway-cache and stale-dashboard theories
+  below were both wrong; kept for the record.
 - Symptom: the Relay page loads (after the dashboard/manifest.json fix,
   commit 61f8798) and lists messages with correct sender/Relay ID/ts,
   but body/preview are empty in the app. CLI `inbox`/`history`, the
@@ -203,12 +212,20 @@ first so the history is visible.
   member's visibility, and history/export semantics. No code in this
   item.
 
-### Attachment support — design doc first
-- **What:** design only: chunked hybrid-encrypted blobs, size caps,
-  at-rest layout (ciphertext files next to the DB?), export behavior,
-  daemon request-size limits. Write `docs/ATTACHMENTS.md`.
-- **Done when:** the doc fixes a max size, a chunking/reassembly
-  scheme, and failure semantics for partial transfers.
+### Attachment support — shipped 2026-12-12
+- [x] **What shipped:** streamed hybrid-encrypted blobs (1 MiB
+  SecretBox frames, per-attachment data key wrapped into the
+  message envelope, plaintext SHA-256 verified after decrypt),
+  ciphertext-only at rest, caps 500 MB/file and 1 GB/message
+  (configurable), sender/receiver oversize refusal, orphan GC.
+  Design lives in PROTOCOL §5.5/§10. Surfaces: CLI `send --attach`
+  + `export --attachments`, MCP/plugin send tools, desktop
+  composer (button, drag, paste) with inline image/video/audio.
+  Media reaches the desktop renderer via the host's file-ticket
+  system with **absolute** URLs (the renderer is a `file://`
+  document — relative URLs are never requested); agents get the
+  decrypted local path in `local` notifications and can fetch any
+  attachment with `relay_download_attachment`.
 
 ### Key backup / recovery flow — shipped 2026-12-12
 - [x] **What shipped:** `hermes_relay/backup.py` + CLI `backup --out` /
