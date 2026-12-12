@@ -117,6 +117,29 @@ def parse_notify_target_spec(spec: str) -> dict:
     return target
 
 
+def _sanitize_group_block(raw) -> dict | None:
+    """Validate a group block off the wire (docs/GROUPS.md). The
+    payload is signed, but a buggy or hostile accepted contact can
+    still put anything in it — wrong types here must degrade to
+    "not a group message", never break a view or the store.
+    Returns {"id", "name", "members"} or None."""
+    if not isinstance(raw, dict):
+        return None
+    group_id = raw.get("id")
+    if not isinstance(group_id, str) or not (1 <= len(group_id) <= 64):
+        return None
+    name = raw.get("name")
+    if name is not None and not isinstance(name, str):
+        return None
+    members = raw.get("members")
+    if not isinstance(members, list) or len(members) > 256:
+        return None
+    clean = [m for m in members
+             if isinstance(m, str) and 1 <= len(m) <= 256]
+    return {"id": group_id, "name": (name or "")[:200],
+            "members": clean}
+
+
 def _looks_like_address(text: str) -> bool:
     """Loose host:port shape check for the paste-box add (the transport
     stays the judge of reachability; this only routes the input)."""
@@ -919,16 +942,28 @@ class RelayClient:
                    attachments=None) -> dict:
         """Send the same message to several contacts at once. Each
         recipient is an independent send: one failing (unknown name,
-        not accepted yet) never blocks the others. Returns
-        {"sent": [send results], "failed": [{to, error}]}."""
-        sent, failed = [], []
+        not accepted yet) never blocks the others, and the same
+        contact named twice (or by two aliases) gets ONE copy.
+        Returns {"sent": [...], "failed": [{to, error}],
+        "skipped": [{to, reason}]}."""
+        sent, failed, skipped = [], [], []
+        seen = set()
         for query in queries:
             try:
-                sent.append(self.send(query, body,
+                contact = self.resolve(query)
+            except Exception as exc:
+                failed.append({"to": query, "error": str(exc)})
+                continue
+            if contact["sign_pub"] in seen:
+                skipped.append({"to": query, "reason": "duplicate"})
+                continue
+            seen.add(contact["sign_pub"])
+            try:
+                sent.append(self.send(contact["sign_pub"], body,
                                       attachments=attachments))
             except Exception as exc:
                 failed.append({"to": query, "error": str(exc)})
-        return {"sent": sent, "failed": failed}
+        return {"sent": sent, "failed": failed, "skipped": skipped}
 
     def _present_group(self, row: dict) -> dict:
         members = []
@@ -1066,22 +1101,27 @@ class RelayClient:
                 or msg["peer"][:12]
         group_info = None
         if msg["direction"] == "in" and inner:
-            block = inner.get("group")
-            if isinstance(block, dict) and block.get("id"):
-                # First sight of this group copy: file the message
-                # under the group and learn/refresh the roster the
-                # sender asserted (docs/GROUPS.md — the roster is
-                # sender-signed, like the body).
-                members = [m for m in block.get("members") or []
-                           if isinstance(m, str)]
-                if msg["peer"] not in members:
-                    members.append(msg["peer"])
-                self.store.upsert_group(
-                    group_id=block["id"], name=block.get("name") or "",
-                    members=members, ts=msg["ts"])
+            block = _sanitize_group_block(inner.get("group"))
+            if block is not None:
+                # First sight of this group: learn the roster the
+                # sender asserted (docs/GROUPS.md). The FIRST roster
+                # seen for a group id is authoritative locally —
+                # later blocks file their message under the group but
+                # never rewrite the roster, so a member can't inject
+                # a new recipient into YOUR future fan-outs.
+                if msg["peer"] not in block["members"]:
+                    block["members"].append(msg["peer"])
+                existing = self.store.get_group(block["id"])
+                if existing is None:
+                    self.store.upsert_group(
+                        group_id=block["id"], name=block["name"],
+                        members=block["members"], ts=msg["ts"])
+                    group_info = {"id": block["id"],
+                                  "name": block["name"]}
+                else:
+                    group_info = {"id": existing["id"],
+                                  "name": existing["name"]}
                 self.store.set_message_group(msg["id"], block["id"])
-                group_info = {"id": block["id"],
-                              "name": block.get("name") or ""}
         if group_info is None and msg.get("group_id"):
             row = self.store.get_group(msg["group_id"])
             group_info = {"id": msg["group_id"],

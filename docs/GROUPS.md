@@ -22,10 +22,15 @@ is a list of sign_pubs — plus a convention for messages:
   `members` is the FULL roster including the sender, asserted by
   the sender and covered by the payload's dual signatures — as
   trustworthy as the body itself, no more, no less.
-- A receiver files the copy under `group.id` and learns/refreshes
-  its local roster from the block. A peer whose client predates
-  groups ignores the field (§10) and shows a plain 1:1 message —
-  the text always arrives.
+- A receiver files the copy under `group.id` and learns the roster
+  from the block — **first roster wins**: the first block seen for
+  a group id sets the local roster, and later blocks (same id, any
+  sender) file their message but never rewrite it. A signature
+  proves a sender asserted a roster, not that they may change
+  yours; without this rule a member could add a stranger to the
+  roster and your next reply would fan out to them. A peer whose
+  client predates groups ignores the field (§10) and shows a plain
+  1:1 message — the text always arrives.
 
 There is deliberately **no shared group key** in v1: fan-out reuses
 the audited per-contact hybrid encryption, per-member receipts, the

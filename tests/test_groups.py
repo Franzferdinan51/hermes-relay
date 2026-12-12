@@ -101,6 +101,75 @@ def test_group_needs_two_members(trio):
         alice.client.create_group("Duo", ["Bob"])
 
 
+def test_roster_is_first_seen_wins(trio):
+    """A member's later block carrying a DIFFERENT roster files its
+    message but never rewrites the local roster — otherwise any
+    member could inject a new recipient into everyone else's
+    fan-out (Codex review, 630358f)."""
+    alice, bob, carol = trio
+    group = alice.client.create_group("Weekend", ["Bob", "Carol"])
+    alice.client.send_group(group["id"], "original roster")
+    _wait_group_msg(carol.client, group["id"])
+
+    dave_pub = "D" * 43  # a key Carol has never seen in this group
+    roster = [m["sign_pub"] for m in group["members"]]
+    forged = {"id": group["id"], "name": "Weekend",
+              "members": roster + [dave_pub]}
+    bob.client.send(carol.client.identity.sign_pub_b64, "forged roster",
+                    group=forged)
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        thread = carol.client.group_thread(group["id"])
+        if any(m["body"] == "forged roster" for m in thread["messages"]):
+            break
+        time.sleep(0.2)
+    known = carol.client.list_groups()
+    assert len(known) == 1
+    member_pubs = [m["sign_pub"] for m in known[0]["members"]]
+    assert dave_pub not in member_pubs
+    assert len(member_pubs) == 3
+
+
+def test_malformed_group_block_degrades_to_plain_message(trio):
+    """A signed payload can still carry garbage group metadata
+    (wrong types). Views must show the text as a plain 1:1 message
+    instead of raising (Codex review, 630358f)."""
+    alice, bob, _ = trio
+    alice.client.send(bob.client.identity.sign_pub_b64, "bogus group",
+                      group={"id": 12345, "name": ["x"],
+                             "members": "nope"})
+    deadline = time.time() + 10
+    seen = None
+    while time.time() < deadline:
+        view = bob.client.inbox_view()
+        seen = next((m for m in view if m["body"] == "bogus group"),
+                    None)
+        if seen:
+            break
+        time.sleep(0.2)
+    assert seen is not None
+    assert seen["group"] is None
+    assert bob.client.list_groups() == []
+
+
+def test_multi_send_dedupes_aliases(trio):
+    alice, bob, _ = trio
+    result = alice.client.send_multi(["Bob", "Bob"], "only once")
+    assert len(result["sent"]) == 1
+    assert len(result["skipped"]) == 1
+    deadline = time.time() + 10
+    count = 0
+    while time.time() < deadline:
+        msgs = bob.client.thread("Alice")["messages"]
+        count = sum(1 for m in msgs if m["body"] == "only once")
+        if count:
+            break
+        time.sleep(0.2)
+    time.sleep(0.5)
+    msgs = bob.client.thread("Alice")["messages"]
+    assert sum(1 for m in msgs if m["body"] == "only once") == 1
+
+
 def test_multi_send_is_plain_1to1(trio):
     alice, bob, carol = trio
     result = alice.client.send_multi(["Bob", "Carol", "Nobody"],

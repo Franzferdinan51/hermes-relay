@@ -570,12 +570,22 @@ function RelayPage() {
                   type: 'button', className: btnCls,
                   onClick: () =>
                     act(async () => {
-                      await post('/send', {
+                      const r = await post('/send', {
                         group_id: threadGroup, message: groupReplyBody,
                         attachments: groupReplyStaged.map(s => s.path)
                       })
-                      setGroupReplyBody('')
-                      setGroupReplyStaged([])
+                      const failed = r.failed || []
+                      if (failed.length) {
+                        // Keep the draft — it reached the others,
+                        // and the user decides how to handle the
+                        // members it did NOT reach.
+                        setError(
+                          `Group message did not reach: ` +
+                          failed.map(f => `${f.to} (${f.error})`).join('; '))
+                      } else {
+                        setGroupReplyBody('')
+                        setGroupReplyStaged([])
+                      }
                       const data = await rest(`/group/${encodeURIComponent(threadGroup)}`)
                       setGroupData(data)
                     }),
@@ -768,9 +778,11 @@ function RelayPage() {
                                   attachments: staged.map(s => s.path)
                                 })
                                 const failed = (r.failed || []).length
+                                const skipped = (r.skipped || []).length
                                 setSendStatus(
                                   `sent to ${r.sent.length}` +
-                                  (failed ? ` · ${failed} failed` : ''))
+                                  (failed ? ` · ${failed} failed` : '') +
+                                  (skipped ? ` · ${skipped} duplicate skipped` : ''))
                               } else {
                                 const r = await post('/send', {
                                   contact: sendTo, message: sendBody,
