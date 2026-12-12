@@ -113,8 +113,23 @@ def state() -> dict:
         "contacts": c.list_contacts(),
         "blocked": c.list_blocked(),
         "requests": c.list_requests(),
-        "inbox": c.inbox(limit=50, mark_read=False),
+        "inbox": c.inbox_view(limit=50),
     })
+
+
+@router.get("/inbox")
+def inbox() -> dict:
+    return {"messages": _call(_client().inbox_view, limit=100)}
+
+
+@router.get("/thread/{sign_pub}")
+def thread(sign_pub: str) -> dict:
+    return _call(_client().thread, sign_pub)
+
+
+@router.post("/thread/read")
+def thread_read(body: TargetBody) -> dict:
+    return _call(_client().mark_thread_read, body.target)
 
 
 @router.post("/send")

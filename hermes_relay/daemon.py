@@ -367,8 +367,13 @@ class RelayDaemon:
                     "blocked": client.list_blocked(),
                     "requests": client.list_requests(),
                     "pending_lookups": client.pending_lookups(),
-                    "inbox": client.inbox(limit=50, mark_read=False),
+                    "inbox": client.inbox_view(limit=50),
                 }
+            if method == "GET" and path == "/api/inbox":
+                return 200, {"messages": client.inbox_view(limit=100)}
+            if method == "GET" and path.startswith("/api/thread/"):
+                peer = path[len("/api/thread/"):]
+                return 200, client.thread(peer)
             if method == "GET" and path == "/api/export":
                 fmt = (query.get("format") or ["json"])[0]
                 return 200, {"export": client.export(
@@ -402,6 +407,8 @@ class RelayDaemon:
             if path == "/api/read":
                 client.store.mark_read(obj["id"])
                 return 200, {"read": True}
+            if path == "/api/thread/read":
+                return 200, client.mark_thread_read(obj["peer"])
             if path == "/api/settings":
                 return 200, client.update_settings(
                     name=obj.get("name"), addresses=obj.get("addresses"),

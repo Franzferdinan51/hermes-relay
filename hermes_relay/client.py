@@ -543,6 +543,55 @@ class RelayClient:
                 self.store.mark_read(msg["id"])
         return out
 
+    def _enrich_peer(self, presented: dict) -> dict:
+        """Add the sender's Relay ID + fingerprint to a presented
+        message (from the stored contact card, when we have one) so
+        inbox/thread UIs can show who a message is from in the same
+        terms users share: name + Relay ID + fingerprint."""
+        contact = self.store.get_contact(presented["peer"])
+        if contact:
+            try:
+                presented["peer_relay_id"] = card_relay_id(contact)
+            except Exception:
+                presented["peer_relay_id"] = None
+            from .crypto import fingerprint_of
+            presented["peer_fingerprint"] = fingerprint_of(
+                contact["sign_pub"], contact["box_pub"],
+                contact.get("mlkem_pub", ""), contact.get("mldsa_pub", ""))
+        else:
+            presented["peer_relay_id"] = None
+            presented["peer_fingerprint"] = None
+        presented["unread"] = presented.get("status") == "unread"
+        body = presented.get("body") or ""
+        presented["preview"] = body[:140]
+        return presented
+
+    def inbox_view(self, limit: int = 100):
+        """The page inbox: every incoming message, newest first,
+        decrypted locally, with sender Relay ID/fingerprint and an
+        unread flag. Does NOT mark anything read — opening a thread
+        does that (mark_thread_read)."""
+        return [self._enrich_peer(self._present(m))
+                for m in self.store.list_incoming(limit=limit)]
+
+    def thread(self, query: str, limit: int = 200):
+        """One contact's conversation, chronological, presented like
+        the inbox view, plus the contact summary for the header."""
+        contact = self.resolve(query)
+        try:
+            contact["relay_id"] = card_relay_id(contact)
+        except Exception:
+            contact["relay_id"] = None
+        messages = [self._enrich_peer(self._present(m)) for m in
+                    self.store.list_messages(peer=contact["sign_pub"],
+                                             limit=limit)]
+        return {"contact": contact, "messages": messages}
+
+    def mark_thread_read(self, query: str) -> dict:
+        contact = self.resolve(query)
+        self.store.mark_peer_read(contact["sign_pub"])
+        return {"read": True, "peer": contact["sign_pub"]}
+
     def history(self, query: str | None = None, limit: int = 200):
         peer = None
         if query:

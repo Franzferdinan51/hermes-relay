@@ -37,6 +37,14 @@ PAGE_HTML = r"""<!DOCTYPE html>
 <section id="tab-inbox">
   <h2>Inbox</h2>
   <div id="inbox-list"></div>
+  <div id="thread-view" class="hidden">
+    <button id="thread-back">← inbox</button>
+    <h2 id="thread-title"></h2>
+    <pre id="thread-relay-id" class="muted"></pre>
+    <div id="thread-list"></div>
+    <textarea id="reply-body" rows="3" placeholder="reply"></textarea>
+    <button id="reply-btn">Reply (encrypted)</button>
+  </div>
   <h2>Send</h2>
   <input id="send-to" placeholder="contact name / label / fingerprint">
   <textarea id="send-body" rows="3" placeholder="message"></textarea>
@@ -105,8 +113,12 @@ async function refresh() {
     $('err').textContent = '';
     $('me').textContent = '— ' + state.account.name + ' · ' + state.account.fingerprint;
     $('inbox-list').innerHTML = state.inbox.length ? state.inbox.map(m =>
-      `<div class="card"><b>${esc(m.peer_name)}</b> <span class="muted">${new Date(m.ts*1000).toLocaleString()}</span><br>${esc(m.body)}</div>`).join('')
-      : '<p class="muted">inbox empty</p>';
+      `<div class="card" style="cursor:pointer" onclick="openThread('${m.peer}')">
+       ${m.unread ? '<b>● ' : '<b>'}${esc(m.peer_name)}</b>
+       <span class="muted">${esc(m.peer_fingerprint || '')} · ${new Date(m.ts*1000).toLocaleString()}</span><br>
+       <span class="muted">${esc((m.peer_relay_id || '').slice(0, 44))}${m.peer_relay_id ? '…' : ''}</span><br>
+       ${esc(m.preview || '(undecryptable message)')}</div>`).join('')
+      : '<p class="muted">inbox empty — click a message to open its thread</p>';
     $('contact-list').innerHTML = state.contacts.map(c =>
       `<div class="card"><b>${esc(c.display)}</b> <span class="muted">${esc(c.status)} · ${esc(c.fingerprint)}</span><br>
        <span class="muted">addresses: ${c.addresses.map(esc).join(', ')}${c.pinned ? ' (pinned strict)' : ''}</span><br>
@@ -116,6 +128,7 @@ async function refresh() {
       `<div class="card">${esc(b.display)} <button onclick="unblock('${b.sign_pub}')">unblock</button></div>`).join('') || '<p class="muted">none</p>';
     $('request-list').innerHTML = state.requests.map(r =>
       `<div class="card"><b>${esc(r.display)}</b> <span class="muted">${esc(r.fingerprint)}</span>
+       ${r.relay_id ? '<br><span class="muted">' + esc(r.relay_id) + '</span>' : ''}
        ${r.intro ? '<br>intro: ' + esc(r.intro) : ''}<br>
        <button onclick="acceptReq('${r.id}')">accept</button>
        <button onclick="declineReq('${r.id}')">decline</button>
@@ -132,6 +145,29 @@ async function removeContact(t) { await api('/remove', {contact: t}); refresh();
 async function unblock(t) { await api('/unblock', {target: t}); refresh(); }
 async function acceptReq(id) { await api('/accept', {id}); refresh(); }
 async function declineReq(id) { await api('/decline', {id}); refresh(); }
+
+let threadPeer = null;
+async function openThread(peer) {
+  try {
+    const data = await api('/thread/' + encodeURIComponent(peer));
+    threadPeer = peer;
+    $('thread-title').textContent = (data.contact.display || data.contact.name) + ' · ' + (data.contact.fingerprint || '');
+    $('thread-relay-id').textContent = data.contact.relay_id || '';
+    $('thread-list').innerHTML = data.messages.length ? data.messages.map(m =>
+      `<div class="card"><b>${m.direction === 'in' ? esc(m.peer_name) : 'You'}</b>
+       <span class="muted">${new Date(m.ts*1000).toLocaleString()}</span><br>${esc(m.body)}</div>`).join('')
+      : '<p class="muted">no messages yet</p>';
+    $('thread-view').classList.remove('hidden');
+    await api('/thread/read', {peer});
+    refresh();
+  } catch (e) { err(e); }
+}
+$('thread-back').onclick = () => { threadPeer = null; $('thread-view').classList.add('hidden'); };
+$('reply-btn').onclick = async () => {
+  if (!threadPeer) return;
+  try { await api('/send', {contact: threadPeer, message: $('reply-body').value});
+    $('reply-body').value = ''; openThread(threadPeer); } catch (e) { err(e); }
+};
 
 document.querySelectorAll('nav button').forEach(b => b.onclick = () => {
   document.querySelectorAll('section').forEach(s => s.classList.add('hidden'));

@@ -268,6 +268,11 @@ class Store:
                 req["sign_pub"], req["box_pub"], req.get("mlkem_pub", ""),
                 req.get("mldsa_pub", ""))
             req["display"] = req["name"] or req["fingerprint"]
+            try:
+                from .discovery import card_relay_id
+                req["relay_id"] = card_relay_id(req)
+            except Exception:
+                req["relay_id"] = None
             out.append(req)
         return out
 
@@ -433,6 +438,23 @@ class Store:
         self.conn.execute(
             "UPDATE messages SET status='read' WHERE id=? AND direction='in'",
             (msg_id,))
+        self.conn.commit()
+
+    def list_incoming(self, limit: int = 100):
+        """ALL incoming messages, newest first, read and unread (the
+        inbox view; `inbox()` above is the unread-only queue). Read
+        state is the existing status column — no schema change."""
+        rows = self.conn.execute(
+            "SELECT * FROM messages WHERE direction='in'"
+            " ORDER BY ts DESC LIMIT ?", (limit,))
+        return [dict(r) for r in rows]
+
+    def mark_peer_read(self, peer: str):
+        """Mark every unread incoming message from one peer read (the
+        user opened that thread)."""
+        self.conn.execute(
+            "UPDATE messages SET status='read' WHERE peer=?"
+            " AND direction='in' AND status='unread'", (peer,))
         self.conn.commit()
 
     def queued_outbox(self):

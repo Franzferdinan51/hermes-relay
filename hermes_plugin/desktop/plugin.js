@@ -61,6 +61,21 @@ function RelayPage() {
   const [bind, setBind] = useState('')
   const [port, setPort] = useState('')
   const [flush, setFlush] = useState('')
+  const [threadPeer, setThreadPeer] = useState(null)
+  const [threadData, setThreadData] = useState(null)
+  const [replyBody, setReplyBody] = useState('')
+
+  const openThread = async peer => {
+    try {
+      const data = await rest(`/thread/${encodeURIComponent(peer)}`)
+      setThreadData(data)
+      setThreadPeer(peer)
+      await post('/thread/read', { target: peer })
+      await load()
+    } catch (e) {
+      setError(errText(e))
+    }
+  }
 
   const load = useCallback(async () => {
     try {
@@ -138,19 +153,44 @@ function RelayPage() {
         )
       }),
 
-      tab === 'inbox' &&
+      tab === 'inbox' && threadPeer && threadData &&
         jsxs('div', {
           className: 'flex flex-col gap-2',
           children: [
-            state.inbox.length
-              ? state.inbox.map(m =>
+            jsxs('div', {
+              className: 'flex items-center gap-2',
+              children: [
+                jsx('button', {
+                  type: 'button', className: btnCls,
+                  onClick: () => { setThreadPeer(null); setThreadData(null) },
+                  children: '← Inbox'
+                }),
+                jsx('span', {
+                  className: 'font-medium',
+                  children: threadData.contact.display || threadData.contact.name
+                }),
+                jsx('span', {
+                  className: 'text-(--ui-text-tertiary)',
+                  children: threadData.contact.fingerprint || ''
+                })
+              ]
+            }),
+            jsx('div', {
+              className: 'break-all text-(--ui-text-tertiary)',
+              children: threadData.contact.relay_id || ''
+            }),
+            threadData.messages.length
+              ? threadData.messages.map(m =>
                   jsxs('div', {
                     className: 'rounded-md border border-(--ui-stroke-secondary) p-2',
                     children: [
                       jsxs('div', {
                         className: 'flex justify-between',
                         children: [
-                          jsx('span', { className: 'font-medium', children: m.peer_name }),
+                          jsx('span', {
+                            className: 'font-medium',
+                            children: m.direction === 'in' ? m.peer_name : 'You'
+                          }),
                           jsx('span', {
                             className: 'text-(--ui-text-tertiary)',
                             children: new Date(m.ts * 1000).toLocaleString()
@@ -161,7 +201,71 @@ function RelayPage() {
                     ]
                   }, m.id)
                 )
-              : jsx('div', { className: 'text-(--ui-text-tertiary)', children: 'Inbox empty. When a contact’s agent sends you something, it lands here.' }),
+              : jsx('div', { className: 'text-(--ui-text-tertiary)', children: 'No messages yet.' }),
+            jsx('textarea', {
+              className: inputCls, rows: 3, placeholder: 'reply (end-to-end encrypted)',
+              value: replyBody, onChange: e => setReplyBody(e.target.value)
+            }),
+            jsx('button', {
+              type: 'button', className: btnCls,
+              onClick: () =>
+                act(async () => {
+                  await post('/send', { contact: threadPeer, message: replyBody })
+                  setReplyBody('')
+                  const data = await rest(`/thread/${encodeURIComponent(threadPeer)}`)
+                  setThreadData(data)
+                }),
+              children: 'Reply'
+            })
+          ]
+        }),
+
+      tab === 'inbox' && !threadPeer &&
+        jsxs('div', {
+          className: 'flex flex-col gap-2',
+          children: [
+            state.inbox.length
+              ? state.inbox.map(m =>
+                  jsxs('div', {
+                    className: 'cursor-pointer rounded-md border border-(--ui-stroke-secondary) p-2',
+                    onClick: () => openThread(m.peer),
+                    children: [
+                      jsxs('div', {
+                        className: 'flex justify-between',
+                        children: [
+                          jsxs('span', {
+                            className: m.unread ? 'font-bold' : 'font-medium',
+                            children: [
+                              m.unread ? '● ' : '',
+                              m.peer_name,
+                              m.peer_fingerprint
+                                ? jsx('span', {
+                                    className: 'font-normal text-(--ui-text-tertiary)',
+                                    children: ` · ${m.peer_fingerprint}`
+                                  })
+                                : null
+                            ]
+                          }),
+                          jsx('span', {
+                            className: 'text-(--ui-text-tertiary)',
+                            children: new Date(m.ts * 1000).toLocaleString()
+                          })
+                        ]
+                      }),
+                      m.peer_relay_id
+                        ? jsx('div', {
+                            className: 'break-all text-(--ui-text-tertiary)',
+                            children: m.peer_relay_id.slice(0, 44) + '…'
+                          })
+                        : null,
+                      jsx('div', {
+                        className: 'truncate',
+                        children: m.preview || '(undecryptable message)'
+                      })
+                    ]
+                  }, m.id)
+                )
+              : jsx('div', { className: 'text-(--ui-text-tertiary)', children: 'Inbox empty. When a contact’s agent sends you something, it lands here. Click a message to open the thread.' }),
             jsx('div', { className: sectionTitleCls, children: 'Send a message' }),
             jsx('input', {
               className: inputCls, placeholder: 'contact name / label / fingerprint',
@@ -291,6 +395,7 @@ function RelayPage() {
                       ]
                     }),
                     r.intro ? jsx('div', { children: `intro: ${r.intro}` }) : null,
+                    r.relay_id ? jsx('div', { className: 'break-all text-(--ui-text-tertiary)', children: r.relay_id }) : null,
                     jsxs('div', {
                       className: 'mt-1 flex gap-1',
                       children: [
