@@ -268,6 +268,12 @@ environment (`pip install -e .` from a clone there — not on PyPI yet), then en
   the plugin's own API routes (`hermes_plugin/dashboard/plugin_api.py`).
   For non-desktop users, the daemon serves the same page itself at
   `http://127.0.0.1:<port>/` (loopback only).
+- **Post-quantum backend**: every Python environment that imports
+  `hermes_relay` needs one — preferably `pqcrypto`, or the
+  `kyber-py` + `dilithium-py` fallback. The Hermes desktop app serves
+  plugin API calls from the gateway's profile-environment venv. If that
+  venv has no PQ backend, inbox decryption fails silently and messages
+  render as `(undecryptable message)`.
 - **Arrival notifications**: a watcher in the plugin polls your inbox
   (a local store read — a stopped daemon just means nothing new
   lands) and, when a message arrives, asks Hermes to surface it via

@@ -45,12 +45,18 @@ except Exception:  # pragma: no cover - exercised only without pqcrypto
 
             @staticmethod
             def encaps(pk):
-                ss, ct = _kem_cls.encapsulate(pk)
+                encaps = getattr(_kem_cls, "encaps", None)
+                if encaps is None:
+                    encaps = getattr(_kem_cls, "encapsulate")
+                ss, ct = encaps(pk)
                 return ct, ss
 
             @staticmethod
             def decaps(sk, ct):
-                return _kem_cls.decapsulate(sk, ct)
+                decaps = getattr(_kem_cls, "decaps", None)
+                if decaps is None:
+                    decaps = getattr(_kem_cls, "decapsulate")
+                return decaps(sk, ct)
 
         class _SignShim:
             @staticmethod
