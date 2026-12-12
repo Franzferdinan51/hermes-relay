@@ -191,3 +191,20 @@ def test_multi_send_is_plain_1to1(trio):
         assert msgs[-1]["body"] == "same text, no group"
         assert msgs[-1]["group"] is None
     assert alice.client.list_groups() == []
+
+
+def test_group_thread_collapses_own_fanout_copies(trio):
+    alice, bob, carol = trio
+    group = alice.client.create_group("Weekend", ["Bob", "Carol"])
+    alice.client.send_group(group["id"], "one bubble please")
+    thread = alice.client.group_thread(group["id"])
+    own = [m for m in thread["messages"] if m["direction"] == "out"]
+    assert len(own) == 1
+    assert own[0]["body"] == "one bubble please"
+    assert own[0]["fanout_count"] == 2
+    # A second, distinct send is its own bubble.
+    alice.client.send_group(group["id"], "second bubble")
+    thread = alice.client.group_thread(group["id"])
+    own = [m for m in thread["messages"] if m["direction"] == "out"]
+    assert [m["body"] for m in own] == ["one bubble please",
+                                        "second bubble"]

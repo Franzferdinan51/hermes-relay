@@ -307,3 +307,86 @@ def test_summary_notification_does_not_materialize(state_path,
     assert n.poll_once() == 1  # one baseline summary
     assert "unread relay message" in injector.calls[0]
     assert client.decrypt_calls == []
+
+
+# ------------------------------------------------------------------
+# Session gate: a chat target whose chat has no committed gateway
+# session holds its notifications (nothing marked, baseline intact)
+# and warns the owner once via the local target.
+# ------------------------------------------------------------------
+
+LOCAL_T = {"type": "local"}
+CHAT_T = {"type": "chat", "platform": "telegram", "chat_id": "1712710057"}
+GATED_SETTINGS = {"notify_targets": [LOCAL_T, CHAT_T]}
+
+
+def make_gated(client, injector, state_path, check):
+    return InboxNotifier(lambda: client, injector,
+                         state_path=state_path, poll_secs=10,
+                         session_check=check)
+
+
+def _chat_state(state_path):
+    data = json.loads(Path(state_path).read_text())
+    return data["targets"]["chat:telegram:1712710057"]
+
+
+def test_sessionless_chat_holds_everything_and_warns_once(state_path):
+    client = FakeClient([msg("m1")], settings=GATED_SETTINGS)
+    injector = Injector()
+    n = make_gated(client, injector, state_path, lambda t: False)
+    n.poll_once()
+    # Local baselined (summary) + exactly one warning; the chat
+    # target itself was never injected into.
+    assert CHAT_T not in injector.targets
+    warnings = [c for c in injector.calls if "alerts are waiting" in c]
+    assert len(warnings) == 1
+    st = _chat_state(state_path)
+    assert st["baselined"] is False
+    assert st["notified"] == []
+    assert st["warned"] is True
+    # Second poll: no re-warning, still nothing to the chat target.
+    calls_before = len(injector.calls)
+    n.poll_once()
+    assert len(injector.calls) == calls_before
+    assert CHAT_T not in injector.targets
+
+
+def test_session_appearing_releases_held_notifications(state_path):
+    client = FakeClient([msg("m1")], settings=GATED_SETTINGS)
+    injector = Injector()
+    gate = {"open": False}
+    n = make_gated(client, injector, state_path,
+                   lambda t: gate["open"])
+    n.poll_once()
+    assert CHAT_T not in injector.targets
+    gate["open"] = True
+    n.poll_once()
+    # The held message arrives as the chat target's baseline summary,
+    # and the warning re-arms for a future lapse.
+    assert CHAT_T in injector.targets
+    st = _chat_state(state_path)
+    assert st["baselined"] is True
+    assert st["notified"] == ["m1"]
+    assert st["warned"] is False
+
+
+def test_unknown_session_state_delivers_as_before(state_path):
+    client = FakeClient([msg("m1")], settings=GATED_SETTINGS)
+    injector = Injector()
+    n = make_gated(client, injector, state_path, lambda t: None)
+    n.poll_once()
+    assert CHAT_T in injector.targets
+    assert _chat_state(state_path)["baselined"] is True
+
+
+def test_sessionless_chat_without_local_target_stays_silent(state_path):
+    client = FakeClient([msg("m1")],
+                        settings={"notify_targets": [CHAT_T]})
+    injector = Injector()
+    n = make_gated(client, injector, state_path, lambda t: False)
+    n.poll_once()
+    n.poll_once()
+    assert injector.calls == []
+    st = _chat_state(state_path)
+    assert st["baselined"] is False and st["notified"] == []

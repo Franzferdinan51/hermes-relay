@@ -60,3 +60,14 @@ def test_block_by_invite_token(solo, tmp_path):
     # and adding a blocked key is refused locally
     with pytest.raises(RelayError):
         solo.client.add_contact(other.invite())
+
+
+def test_long_lived_client_sees_external_settings_writes(solo):
+    # The Hermes plugin caches one RelayClient for the gateway's
+    # life; settings written by another surface (CLI/MCP/page) must
+    # show up without reconstructing it — the notify watcher once
+    # kept the target list snapshotted at gateway start.
+    first = solo.client
+    assert first.get_settings()["flush_interval_secs"] == 20
+    RelayClient(solo.home).update_settings(flush_interval_secs=99)
+    assert first.get_settings()["flush_interval_secs"] == 99

@@ -157,3 +157,92 @@ def local_session_candidates(home, profile: str | None = None) -> list[str]:
             seen.add(key)
             out.append(key)
     return out
+
+
+def _profile_match(session_key: str, origin: dict, prefixes,
+                   profiles) -> bool:
+    """The profile half of _matches, for any platform: the entry
+    must belong to this profile (key namespace + origin profile)."""
+    if not isinstance(origin, dict):
+        return False
+    if prefixes and not session_key.startswith(prefixes):
+        return False
+    origin_profile = origin.get("profile")
+    if origin_profile is not None and not isinstance(origin_profile, str):
+        origin_profile = str(origin_profile)
+    return origin_profile in profiles
+
+
+def _routing_origins(home: Path) -> list[tuple[str, dict]]:
+    """(session_key, origin) pairs from the gateway routing store,
+    DB first, JSON mirror when the DB yields nothing."""
+    pairs: list[tuple[str, dict]] = []
+    db_path = home / "state.db"
+    if db_path.is_file():
+        try:
+            conn = sqlite3.connect(
+                f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+            try:
+                rows = conn.execute(
+                    "SELECT session_key, entry_json FROM"
+                    " gateway_routing ORDER BY updated_at DESC"
+                ).fetchall()
+            finally:
+                conn.close()
+            for session_key, entry_json in rows:
+                try:
+                    entry = json.loads(entry_json)
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(entry, dict) \
+                        and isinstance(entry.get("origin"), dict):
+                    key = entry.get("session_key") or session_key
+                    pairs.append((str(key), entry["origin"]))
+        except Exception as exc:
+            logger.debug("relay notify: gateway_routing read failed:"
+                         " %s", exc)
+            pairs = []
+    if pairs:
+        return pairs
+    path = home / "sessions" / "sessions.json"
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    for key, entry in data.items():
+        if isinstance(entry, dict) \
+                and isinstance(entry.get("origin"), dict):
+            pairs.append((str(key), entry["origin"]))
+    return pairs
+
+
+def chat_session_exists(home, profile: str | None,
+                        platform: str, chat_id) -> bool:
+    """True when this profile's gateway holds a committed session
+    for (platform, chat_id) — the precondition for a chat notify
+    target to actually receive an injection: the host can continue
+    a chat, never open one (see ROADMAP: session-less chat bug).
+    Read-only and best-effort; any store failure reads as False
+    only when the store was readable but empty of the chat — a
+    hard failure also returns False, and the caller treats False
+    as "hold, don't mark notified", which is the safe direction."""
+    try:
+        home = Path(home)
+    except Exception:
+        return False
+    prefixes, profiles = _profile_rules(profile)
+    want_platform = (platform or "").strip().lower()
+    want_chat = str(chat_id or "").strip()
+    if not want_platform or not want_chat:
+        return False
+    for key, origin in _routing_origins(home):
+        if (origin.get("platform") or "").strip().lower() \
+                != want_platform:
+            continue
+        if str(origin.get("chat_id") or "").strip() != want_chat:
+            continue
+        if _profile_match(key, origin, prefixes, profiles):
+            return True
+    return False

@@ -154,6 +154,7 @@ class RelayClient:
     def __init__(self, home=None, discovery=None):
         self.home = Path(home) if home else data_home()
         self.keyfile = load_keyfile_at(self.home)
+        self._keyfile_mtime = self._stat_keyfile()
         self.identity = load_identity_at(self.home)
         self.store = Store(self.home / DBFILE)
         self.blobs = BlobStore(self.home)
@@ -244,7 +245,37 @@ class RelayClient:
     # settings — one surface, exposed identically via CLI, MCP, the
     # Hermes plugin, and the page UI. The keyfile is the source of truth.
     # ------------------------------------------------------------------
+    def _stat_keyfile(self):
+        try:
+            return (self.home / KEYFILE).stat().st_mtime
+        except OSError:
+            return None
+
+    def _refresh_keyfile(self) -> None:
+        """Re-read the keyfile when another surface rewrote it.
+
+        Long-lived clients — the Hermes plugin's cached client above
+        all — otherwise serve the settings snapshotted when they
+        were constructed: the notify watcher kept using the target
+        list from gateway start, so settings edits only took effect
+        on a gateway restart (found live 2026-12-12). The keyfile on
+        disk is the source of truth; an mtime check per settings
+        read is cheap and keeps every surface honest."""
+        mtime = self._stat_keyfile()
+        if mtime is None or mtime == self._keyfile_mtime:
+            return
+        try:
+            fresh = load_keyfile_at(self.home)
+        except Exception:
+            return
+        self._keyfile_mtime = mtime
+        if fresh.get("local_key") != self.keyfile.get("local_key"):
+            self._local_box = nacl.secret.SecretBox(
+                b64d(fresh["local_key"]))
+        self.keyfile = fresh
+
     def get_settings(self) -> dict:
+        self._refresh_keyfile()
         targets = derive_notify_targets(self.keyfile)
         first_chat = next((t for t in targets if t["type"] == "chat"),
                           None)
@@ -360,6 +391,7 @@ class RelayClient:
             fields["notify_targets"] = None
         if fields:
             self.keyfile = update_keyfile_at(self.home, **fields)
+            self._keyfile_mtime = self._stat_keyfile()
             if name is not None:
                 self.identity.name = name
         return self.get_settings()
@@ -371,6 +403,7 @@ class RelayClient:
         if not addrs:
             raise RelayError("invite must advertise at least one address")
         self.keyfile = update_keyfile_at(self.home, addresses=addrs)
+        self._keyfile_mtime = self._stat_keyfile()
         return {"addresses": self.my_addresses,
                 "invite": self.invite_token()}
 
@@ -1065,6 +1098,47 @@ class RelayClient:
         for msg in self.store.ungrouped_incoming():
             self._present(msg)
 
+    # One fan-out lands in the store as one outgoing row per member
+    # (each copy has its own delivery state — that part is real).
+    # Presented as a thread it read as the same bubble repeated once
+    # per member, so collapse a run of own copies that share a body
+    # and a send instant into one presented message carrying the
+    # fan-out count and the least-advanced copy status.
+    _FANOUT_WINDOW_SECS = 10
+    _STATUS_RANK = {"pending": 0, "queued": 0, "sent": 1,
+                    "delivered": 2, "read": 3}
+
+    def _collapse_fanout(self, messages: list[dict]) -> list[dict]:
+        out: list[dict] = []
+        for msg in messages:
+            prev = out[-1] if out else None
+            if (prev is not None
+                    and msg.get("direction") == "out"
+                    and prev.get("direction") == "out"
+                    and prev.get("_fanout_first")
+                    and msg.get("body") is not None
+                    and msg.get("body") == prev.get("body")
+                    and msg.get("peer") not in prev["_fanout_peers"]
+                    and abs(float(msg.get("ts") or 0)
+                            - float(prev.get("_fanout_ts") or 0))
+                        <= self._FANOUT_WINDOW_SECS):
+                prev["fanout_count"] = prev.get("fanout_count", 1) + 1
+                prev["_fanout_peers"].add(msg.get("peer"))
+                if (self._STATUS_RANK.get(msg.get("status"), 1)
+                        < self._STATUS_RANK.get(prev.get("status"), 1)):
+                    prev["status"] = msg.get("status")
+                continue
+            msg = dict(msg)
+            if msg.get("direction") == "out":
+                msg["_fanout_first"] = True
+                msg["_fanout_ts"] = msg.get("ts")
+                msg["_fanout_peers"] = {msg.get("peer")}
+            out.append(msg)
+        for msg in out:
+            for key in ("_fanout_first", "_fanout_ts", "_fanout_peers"):
+                msg.pop(key, None)
+        return out
+
     def group_thread(self, ref: str, limit: int = 200) -> dict:
         # Backfill FIRST: a group we only know from incoming messages
         # doesn't exist locally until a group copy has been filed.
@@ -1074,7 +1148,7 @@ class RelayClient:
                     self.store.list_messages_by_group(group["id"],
                                                       limit=limit)]
         return {"group": self._present_group(group),
-                "messages": messages}
+                "messages": self._collapse_fanout(messages)}
 
     def mark_group_read(self, ref: str) -> dict:
         self._backfill_groups()

@@ -9,7 +9,8 @@ JSON, plus the JSON mirror for the fallback cases. No Hermes needed.
 import json
 import sqlite3
 
-from hermes_plugin.local_sessions import local_session_candidates
+from hermes_plugin.local_sessions import (chat_session_exists,
+                                          local_session_candidates)
 
 DESKTOP_KEY = "agent:main:local:dm:20260822_145112_2fdc33"
 CLI_KEY = "agent:main:local:dm:local-aaaa"
@@ -116,3 +117,62 @@ def test_unreadable_db_falls_back_to_json(tmp_path):
                       "updated_at": "2026-12-12T13:19:41"},
     })
     assert local_session_candidates(tmp_path, "default") == [DESKTOP_KEY]
+
+
+# ------------------------------------------------------------------
+# chat_session_exists: the notify watcher's session gate reads the
+# same routing store for (platform, chat_id) pairs.
+# ------------------------------------------------------------------
+
+def _chat_entry(platform, chat_id, profile=None):
+    origin = {"platform": platform, "chat_id": chat_id}
+    if profile is not None:
+        origin["profile"] = profile
+    return {"session_key": None, "origin": origin}
+
+
+def _write_routing_db(home, rows):
+    import sqlite3
+    conn = sqlite3.connect(home / "state.db")
+    conn.execute("CREATE TABLE gateway_routing (session_key TEXT,"
+                 " entry_json TEXT, updated_at REAL)")
+    for key, entry, ts in rows:
+        entry = dict(entry)
+        entry["session_key"] = key
+        conn.execute("INSERT INTO gateway_routing VALUES (?, ?, ?)",
+                     (key, json.dumps(entry), ts))
+    conn.commit()
+    conn.close()
+
+
+def test_chat_session_exists_in_db(tmp_path):
+    _write_routing_db(tmp_path, [
+        ("agent:main:telegram:dm:1712710057",
+         _chat_entry("telegram", "1712710057"), 2.0),
+        ("agent:main:local:dm:20260822_145112_2fdc33",
+         _chat_entry("local", "20260822_145112_2fdc33"), 1.0),
+    ])
+    assert chat_session_exists(tmp_path, "default", "telegram",
+                               "1712710057") is True
+    assert chat_session_exists(tmp_path, "default", "telegram",
+                               "999") is False
+    assert chat_session_exists(tmp_path, "default", "whatsapp",
+                               "1712710057") is False
+
+
+def test_chat_session_exists_json_fallback(tmp_path):
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    (sessions / "sessions.json").write_text(json.dumps({
+        "agent:main:telegram:dm:42": {
+            "origin": {"platform": "telegram", "chat_id": "42"},
+            "updated_at": "2026-12-01T00:00:00",
+        },
+    }))
+    assert chat_session_exists(tmp_path, None, "telegram", "42") is True
+    assert chat_session_exists(tmp_path, None, "telegram", "43") is False
+
+
+def test_chat_session_exists_no_store(tmp_path):
+    assert chat_session_exists(tmp_path, "default", "telegram",
+                               "1") is False

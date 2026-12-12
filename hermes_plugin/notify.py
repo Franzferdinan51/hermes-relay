@@ -34,6 +34,18 @@ Delivery semantics — per target, independently:
 - **Read means silent.** A message read anywhere (Relay page, CLI,
   another client) before its notification landed is never notified;
   one already notified is never repeated.
+- **Session-less chats hold, never drop.** A chat target whose
+  chat has no committed session on the gateway can never receive
+  an injection — the host admits the turn at schedule time but
+  denies it at dispatch, because a plugin can continue a chat, not
+  open one (found live 2026-12-12: Telegram home-channel alerts
+  silently marked notified, never delivered). When a
+  ``session_check`` is wired, a chat target with no session is
+  skipped entirely — nothing is marked notified, the baseline is
+  not consumed — and the owner gets ONE warning via the local
+  target telling them the one action that fixes it (message the
+  bot once). Once a session exists, delivery proceeds (baseline
+  summary first) and the warning re-arms.
 - **Failures retry, quietly, per target.** One target refusing breaks
   only its own round; the others still deliver, and the refused one
   retries next poll. Poll errors are logged and swallowed — the
@@ -151,6 +163,19 @@ def format_summary_notification(unread: list[dict]) -> str:
     return text
 
 
+def format_blocked_warning(platform: str, count: int) -> str:
+    """The one-time owner warning for a session-less chat target."""
+    label = (platform or "chat").strip() or "chat"
+    noun = "message is" if count == 1 else "messages are"
+    return (
+        f"[hermes-relay] {label} alerts are waiting: {count} relay "
+        f"{noun} in your inbox, but Hermes can't open a new {label} "
+        f"chat on its own — it can only continue one you've started. "
+        f"Send your {label} bot any message once (even \"hi\") and "
+        f"relay alerts will land there from then on."
+    )
+
+
 def target_key(target: dict) -> str:
     """Stable state key for a notify target: ``local``, or
     ``chat:<platform>:<chat_id>`` — ``@home`` when the chat_id is
@@ -175,23 +200,31 @@ def _v1_implied_target_key(settings: dict) -> str:
 
 
 class _TargetState:
-    __slots__ = ("baselined", "notified")
+    __slots__ = ("baselined", "notified", "warned")
 
-    def __init__(self, baselined: bool = False, notified=()):
+    def __init__(self, baselined: bool = False, notified=(),
+                 warned: bool = False):
         self.baselined = bool(baselined)
         self.notified = set(notified)
+        self.warned = bool(warned)
 
 
 class InboxNotifier:
     """Polls a RelayClient inbox and injects one host turn per new
     unread message **per notify target**. ``client_factory()`` must
     return a RelayClient (or raise); ``inject(text, target) -> bool``
-    performs the host injection for one target."""
+    performs the host injection for one target.
+    ``session_check(target) -> bool | None`` (optional) reports
+    whether a chat target's chat has a committed gateway session;
+    False holds that target's notifications without marking them,
+    None means unknown and delivery proceeds as before."""
 
     def __init__(self, client_factory, inject, *, state_path,
-                 poll_secs: int = 30, log=None):
+                 poll_secs: int = 30, log=None, session_check=None):
         self._client_factory = client_factory
         self._inject = inject
+        self._session_check = session_check
+        self._blocked: set[str] = set()
         self._state_path = Path(state_path)
         self._poll_secs = max(10, int(poll_secs))
         self._log = log or logger
@@ -216,7 +249,8 @@ class InboxNotifier:
                 if isinstance(raw, dict):
                     self._targets[str(key)] = _TargetState(
                         raw.get("baselined"),
-                        [str(x) for x in raw.get("notified", [])])
+                        [str(x) for x in raw.get("notified", [])],
+                        raw.get("warned"))
         elif "notified" in data or "baselined" in data:
             # v1 state: parked until the first poll, when the settings
             # say which target it belongs to.
@@ -230,7 +264,8 @@ class InboxNotifier:
                 "v": 2,
                 "targets": {
                     key: {"baselined": st.baselined,
-                          "notified": sorted(st.notified)}
+                          "notified": sorted(st.notified),
+                          "warned": st.warned}
                     for key, st in sorted(self._targets.items())
                 },
             }))
@@ -302,6 +337,26 @@ class InboxNotifier:
         refusal stops only this target's round."""
         key = target_key(target)
         st = self._targets.setdefault(key, _TargetState())
+        # Session gate: a chat target with no committed session on
+        # the gateway can never receive the injection (the host
+        # denies it at dispatch, invisibly to us). Hold everything
+        # for this target — no baseline, nothing marked — and let
+        # poll_once warn the owner once. Unknown (None) proceeds.
+        if (target or {}).get("type") == "chat" \
+                and self._session_check is not None:
+            try:
+                has_session = self._session_check(target)
+            except Exception as exc:
+                self._log.debug(
+                    "relay notify: session check for %s raised: %s",
+                    key, exc)
+                has_session = None
+            if has_session is False:
+                self._blocked.add(key)
+                return 0
+            if has_session is True and st.warned:
+                st.warned = False  # delivered — re-arm the warning
+                self._save_state()
         # Prune ids the store no longer holds at all (deleted account
         # data, removed contacts); an id that merely flipped to read
         # is dropped by the same rule once it leaves the presented
@@ -356,6 +411,7 @@ class InboxNotifier:
         present_ids = {m["id"] for m in view}
         unread = [m for m in view if m.get("unread")]
         sent = 0
+        self._blocked = set()
         try:
             self._migrate_v1(settings)
             for target in targets:
@@ -368,10 +424,47 @@ class InboxNotifier:
                     self._log.warning(  # the others
                         "relay notify: target %s round failed: %s",
                         target_key(target), exc)
+            if self._blocked and unread:
+                self._warn_blocked(targets, len(unread))
             return sent
         except Exception as exc:  # malformed rows, …
             self._log.warning("relay notify: poll round failed: %s", exc)
             return sent
+
+    def _warn_blocked(self, targets: list, unread_count: int) -> None:
+        """One warning per blocked chat target, delivered via the
+        local target when one is configured (otherwise a log line —
+        there is no consented local surface to surface it on). The
+        warned flag persists per target and re-arms once delivery
+        succeeds, so a later lapse warns again — once."""
+        local_target = next(
+            (t for t in targets if isinstance(t, dict)
+             and (t or {}).get("type") != "chat"),
+            None)
+        for target in targets:
+            if not isinstance(target, dict):
+                continue
+            key = target_key(target)
+            if key not in self._blocked:
+                continue
+            st = self._targets.setdefault(key, _TargetState())
+            if st.warned:
+                continue
+            platform = (target.get("platform") or "chat").strip()
+            if local_target is None:
+                self._log.info(
+                    "relay notify: %s target %s has no gateway "
+                    "session; holding its notifications (no local "
+                    "target configured to warn through)", platform,
+                    key)
+                st.warned = True
+                self._save_state()
+                continue
+            if self._try_inject(
+                    format_blocked_warning(platform, unread_count),
+                    local_target):
+                st.warned = True
+                self._save_state()
 
     # -- thread ----------------------------------------------------------
 

@@ -168,6 +168,42 @@ def _make_inject(ctx, *, hermes_home=None, profile_name=None,
     return inject
 
 
+def _make_session_check(ctx, *, hermes_home=None, profile_name=None):
+    """Build the session-existence check the notify watcher uses to
+    hold chat-target notifications for chats the bot has never
+    served (see notify.py's session gate and local_sessions.py).
+    Resolves a chat target's effective chat_id — its own, or the
+    platform's Hermes home channel — then asks the gateway's own
+    session store whether a committed session exists for it.
+    Returns None (unknown → deliver as before) whenever the chat
+    can't be resolved; never raises."""
+    from .home_channel import _hermes_home, resolve_home_channel
+    from .local_sessions import chat_session_exists
+
+    def session_check(target: dict):
+        try:
+            platform = (target.get("platform") or "").strip()
+            if not platform:
+                return None
+            chat_id = (target.get("chat_id") or "").strip()
+            if not chat_id:
+                home = resolve_home_channel(platform)
+                if not home or not home.get("chat_id"):
+                    return None  # no home channel saved (yet)
+                chat_id = str(home["chat_id"])
+            home = hermes_home if hermes_home is not None \
+                else _hermes_home()
+            profile = profile_name
+            if profile is None:
+                profile = getattr(ctx, "profile_name", None) or "default"
+            return chat_session_exists(home, profile, platform, chat_id)
+        except Exception as exc:
+            logger.debug("hermes-relay session check failed: %s", exc)
+            return None
+
+    return session_check
+
+
 def _start_notifier(ctx, tools) -> None:
     """Start the inbox notification watcher (see notify.py).
 
@@ -202,7 +238,8 @@ def _start_notifier(ctx, tools) -> None:
     notifier = InboxNotifier(
         tools._client, inject,
         state_path=Path(client.home) / "notify-state.json",
-        poll_secs=int(settings.get("notify_poll_secs", 30)))
+        poll_secs=int(settings.get("notify_poll_secs", 30)),
+        session_check=_make_session_check(ctx))
     notifier.start()
     _NOTIFIER = notifier
     on_unload = getattr(ctx, "on_unload", None)
