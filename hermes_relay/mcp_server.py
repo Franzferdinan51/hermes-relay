@@ -226,35 +226,58 @@ def _download_attachment_fallback(client, message_id, attachment_id):
     """Self-contained equivalent of hermes_plugin.media_cache.
     download_attachment, for MCP embeddings where the Hermes
     plugin package is not installed alongside hermes_relay."""
+    # Lookup mirrors hermes_plugin.media_cache.find_attachment:
+    # guarded store lookup first (a failing store must not kill the
+    # download when a view can still provide the metadata), then the
+    # presented views in order, matching by id, blob or name.
+    def _match(atts):
+        for att in atts or []:
+            if isinstance(att, dict) and (
+                    att.get("id") == attachment_id
+                    or att.get("blob") == attachment_id
+                    or att.get("name") == attachment_id):
+                return att
+        return None
+
     found = None
     store = getattr(client, "store", None)
     get_message = getattr(store, "get_message", None) \
         if store is not None else None
     public = getattr(client, "_public_attachments", None)
-    rows = []
     if callable(get_message) and callable(public):
-        row = get_message(message_id) if message_id else None
+        try:
+            row = get_message(message_id) if message_id else None
+        except Exception:
+            row = None
         if row:
-            rows = [{"id": message_id,
-                     "attachments": public(row)}]
-    if not rows:
-        for view_name in ("inbox_view", "history"):
+            try:
+                found = _match(public(row))
+            except Exception:
+                found = None
+    if not found:
+        for view_name in ("inbox_view", "history", "inbox"):
             view = getattr(client, view_name, None)
-            if callable(view):
-                try:
+            if not callable(view):
+                continue
+            try:
+                if view_name == "inbox":
+                    rows = view(limit=200, mark_read=False)
+                else:
                     rows = view(limit=200)
+            except TypeError:
+                try:
+                    rows = view()
                 except Exception:
-                    rows = []
-                if rows:
-                    break
-    for row in rows or []:
-        if isinstance(row, dict) and row.get("id") == message_id:
-            for att in row.get("attachments") or []:
-                if isinstance(att, dict) and att.get("id") == attachment_id:
-                    found = att
-                    break
-        if found:
-            break
+                    continue
+            except Exception:
+                continue
+            for row in rows or []:
+                if isinstance(row, dict) and row.get("id") == message_id:
+                    found = _match(row.get("attachments"))
+                    if found:
+                        break
+            if found:
+                break
     if not found:
         raise RelayError(
             f"no attachment {attachment_id!r} on message {message_id!r}")

@@ -125,3 +125,29 @@ def test_mcp_fallback_download_attachment(served):
     assert Path(result["path"]).read_bytes() == PNG
     assert result["path"] == str(
         Path(result["path"]).resolve())
+
+
+def test_mcp_fallback_survives_store_failure(served):
+    """A store lookup that raises must not kill the fallback: the
+    shared helper falls through to the inbox/history views, and the
+    fallback mirrors it (Codex review of c8a4f47)."""
+    from hermes_relay.mcp_server import _download_attachment_fallback
+
+    client, _bob = served
+    msg_id, att = _ids(client)
+
+    # Fail only the FIRST lookup: decrypt_attachment_to legitimately
+    # needs the store too, so a permanently dead store is out of
+    # scope — the discrepancy is the unguarded first call.
+    real_get_message = client.store.get_message
+    calls = {"n": 0}
+
+    def flaky(message_id):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("store unavailable")
+        return real_get_message(message_id)
+
+    client.store.get_message = flaky
+    result = _download_attachment_fallback(client, msg_id, att["id"])
+    assert Path(result["path"]).read_bytes() == PNG
