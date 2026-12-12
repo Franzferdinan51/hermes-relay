@@ -161,6 +161,19 @@ const fieldLabelCls = 'text-xs font-medium text-(--ui-text-secondary)'
 const primaryBtnCls =
   'inline-flex items-center gap-1 rounded-full bg-foreground px-4 py-1.5 text-xs font-medium text-background transition hover:opacity-90'
 const idLineCls = 'font-mono text-[11px] text-(--ui-text-tertiary)'
+// Contacts / Requests / Settings surfaces — same language as the
+// inbox: soft filled cards instead of hairline boxes, dark inset
+// blocks for IDs and invites, pill rows for toggles.
+const rowCardCls =
+  'flex flex-col gap-1.5 rounded-2xl border border-transparent bg-white/[0.03] px-4 py-3 shadow-sm'
+const preCls =
+  'whitespace-pre-wrap break-all rounded-xl bg-black/25 px-3.5 py-2.5 font-mono text-[11px] leading-relaxed text-(--ui-text-secondary)'
+const checkRowCls =
+  'flex items-center gap-2.5 rounded-xl bg-white/[0.03] px-3.5 py-2.5 text-sm'
+const dangerBtnCls =
+  'inline-flex items-center gap-1 self-start rounded-full bg-red-500/15 px-3.5 py-1.5 text-xs font-medium text-red-300 transition hover:bg-red-500/25'
+const dangerCardCls =
+  'flex flex-col gap-2.5 rounded-2xl border border-red-500/20 bg-red-500/[0.04] p-4 shadow-sm'
 // Chat surfaces: a soft panel for the message list, and bubbles —
 // incoming neutral-left, outgoing tinted-right — instead of the old
 // full-width hairline boxes (hard on the eyes, no sense of who said
@@ -836,33 +849,33 @@ function RelayPage() {
 
       tab === 'contacts' &&
         jsxs('div', {
-          className: 'flex flex-col gap-2',
+          className: 'flex flex-col gap-3',
           children: [
             state.contacts.length
               ? state.contacts.map(c =>
                   jsxs('div', {
-                    className: 'rounded-md border border-(--ui-stroke-secondary) p-2',
+                    className: rowCardCls,
                     children: [
                       jsxs('div', {
                         className: 'flex items-baseline justify-between',
                         children: [
                           jsx('span', { className: 'font-medium', children: c.display }),
                           jsx('span', {
-                            className: 'text-(--ui-text-tertiary)',
+                            className: 'rounded-full bg-white/[0.06] px-2 py-0.5 text-[11px] text-(--ui-text-secondary)',
                             children: c.status
                           })
                         ]
                       }),
                       jsx('div', { className: idLineCls, children: c.fingerprint }),
                       jsx('div', {
-                        className: 'text-(--ui-text-tertiary)',
+                        className: 'text-xs text-(--ui-text-tertiary)',
                         children: `addresses: ${c.addresses.join(', ')}${c.pinned ? ' (pinned strict)' : ''}`
                       }),
                       jsxs('div', {
-                        className: 'mt-1 flex gap-1',
+                        className: 'mt-1 flex gap-1.5',
                         children: [
                           jsx('button', {
-                            type: 'button', className: btnCls,
+                            type: 'button', className: primaryBtnCls,
                             onClick: () => { setSendTo(c.display); setTab('inbox') },
                             children: 'Message'
                           }),
@@ -882,30 +895,35 @@ function RelayPage() {
                   }, c.sign_pub)
                 )
               : jsx('div', { className: 'text-(--ui-text-tertiary)', children: 'No contacts yet. Paste someone’s Relay ID below.' }),
-            jsx('div', { className: sectionTitleCls, children: 'Add a contact' }),
-            jsx('textarea', {
-              className: inputCls, rows: 3, placeholder: 'their Relay ID (hr_…), invite token (hr1_…), or host:port',
-              value: inviteText, onChange: e => setInviteText(e.target.value)
-            }),
-            jsx('input', {
-              className: inputCls, placeholder: 'intro message (optional)',
-              value: introText, onChange: e => setIntroText(e.target.value)
-            }),
-            jsx('button', {
-              type: 'button', className: btnCls,
-              onClick: () =>
-                act(async () => {
-                  await post('/add', { invite: inviteText, intro: introText || null })
-                  setInviteText('')
-                  setIntroText('')
+            jsxs('div', {
+              className: cardCls,
+              children: [
+                jsx('div', { className: sectionTitleCls, children: 'Add a contact' }),
+                jsx('textarea', {
+                  className: fieldCls, rows: 3, placeholder: 'their Relay ID (hr_…), invite token (hr1_…), or host:port',
+                  value: inviteText, onChange: e => setInviteText(e.target.value)
                 }),
-              children: 'Send contact request'
+                jsx('input', {
+                  className: fieldCls, placeholder: 'intro message (optional)',
+                  value: introText, onChange: e => setIntroText(e.target.value)
+                }),
+                jsx('button', {
+                  type: 'button', className: primaryBtnCls + ' self-start',
+                  onClick: () =>
+                    act(async () => {
+                      await post('/add', { invite: inviteText, intro: introText || null })
+                      setInviteText('')
+                      setIntroText('')
+                    }),
+                  children: 'Send contact request'
+                })
+              ]
             }),
             jsx('div', { className: sectionTitleCls, children: 'Blocked' }),
             state.blocked.length
               ? state.blocked.map(b =>
                   jsxs('div', {
-                    className: 'flex items-center justify-between',
+                    className: 'flex items-center justify-between rounded-2xl bg-white/[0.03] px-4 py-2.5 shadow-sm',
                     children: [
                       jsx('span', { children: b.display }),
                       jsx('button', {
@@ -922,26 +940,30 @@ function RelayPage() {
 
       tab === 'requests' &&
         jsxs('div', {
-          className: 'flex flex-col gap-2',
+          className: 'flex flex-col gap-3',
           children: state.requests.length
             ? state.requests.map(r =>
                 jsxs('div', {
-                  className: 'rounded-md border border-(--ui-stroke-secondary) p-2',
+                  className: rowCardCls,
                   children: [
                     jsxs('div', {
                       className: 'flex items-baseline justify-between',
                       children: [
-                        jsx('span', { className: 'font-medium', children: r.display })
+                        jsx('span', { className: 'font-medium', children: r.display }),
+                        jsx('span', {
+                          className: 'rounded-full bg-amber-400/15 px-2 py-0.5 text-[11px] font-medium text-amber-300',
+                          children: 'wants to connect'
+                        })
                       ]
                     }),
                     jsx('div', { className: idLineCls, children: r.fingerprint }),
-                    r.intro ? jsx('div', { children: `intro: ${r.intro}` }) : null,
+                    r.intro ? jsx('div', { className: 'text-sm text-(--ui-text-secondary)', children: `“${r.intro}”` }) : null,
                     r.relay_id ? jsx('div', { className: 'break-all ' + idLineCls, children: r.relay_id }) : null,
                     jsxs('div', {
-                      className: 'mt-1 flex gap-1',
+                      className: 'mt-1 flex gap-1.5',
                       children: [
                         jsx('button', {
-                          type: 'button', className: btnCls,
+                          type: 'button', className: primaryBtnCls,
                           onClick: () => act(() => post('/accept', { id: r.id })),
                           children: 'Accept'
                         }),
@@ -965,65 +987,76 @@ function RelayPage() {
 
       tab === 'settings' &&
         jsxs('div', {
-          className: 'flex flex-col gap-2',
+          className: 'flex flex-col gap-3',
           children: [
-            jsx('label', { children: 'Display name' }),
-            jsx('input', { className: inputCls, value: name, onChange: e => setName(e.target.value) }),
-            jsx('label', { children: 'Advertised addresses — one per line, in try-order. Only these go into your invite.' }),
-            jsx('textarea', {
-              className: inputCls, rows: 3, value: addresses,
-              onChange: e => setAddresses(e.target.value)
-            }),
-            jsx('label', { children: 'Daemon bind' }),
-            jsx('input', { className: inputCls, value: bind, onChange: e => setBind(e.target.value) }),
-            jsx('label', { children: 'Daemon port' }),
-            jsx('input', { className: inputCls, value: port, onChange: e => setPort(e.target.value) }),
-            jsx('label', { children: 'Store-and-forward retry interval (seconds)' }),
-            jsx('input', { className: inputCls, value: flush, onChange: e => setFlush(e.target.value) }),
-            jsx('div', { className: sectionTitleCls, children: 'Notify me via' }),
-            jsxs('label', {
-              className: 'flex items-center gap-2',
+            jsxs('div', {
+              className: cardCls,
               children: [
-                jsx('input', {
-                  type: 'checkbox', checked: notifyOn,
-                  onChange: e => setNotifyOn(e.target.checked)
+                jsx('div', { className: sectionTitleCls, children: 'Profile & daemon' }),
+                jsx('label', { className: fieldLabelCls, children: 'Display name' }),
+                jsx('input', { className: fieldCls, value: name, onChange: e => setName(e.target.value) }),
+                jsx('label', { className: fieldLabelCls, children: 'Advertised addresses — one per line, in try-order. Only these go into your invite.' }),
+                jsx('textarea', {
+                  className: fieldCls, rows: 3, value: addresses,
+                  onChange: e => setAddresses(e.target.value)
                 }),
-                'Arrival notifications — Hermes tells me when a relay message lands'
+                jsx('label', { className: fieldLabelCls, children: 'Daemon bind' }),
+                jsx('input', { className: fieldCls, value: bind, onChange: e => setBind(e.target.value) }),
+                jsx('label', { className: fieldLabelCls, children: 'Daemon port' }),
+                jsx('input', { className: fieldCls, value: port, onChange: e => setPort(e.target.value) }),
+                jsx('label', { className: fieldLabelCls, children: 'Store-and-forward retry interval (seconds)' }),
+                jsx('input', { className: fieldCls, value: flush, onChange: e => setFlush(e.target.value) })
               ]
             }),
-            jsxs('label', {
-              className: 'flex items-center gap-2',
+            jsxs('div', {
+              className: cardCls,
               children: [
-                jsx('input', {
-                  type: 'checkbox', checked: notifyLocal,
-                  onChange: e => setNotifyLocal(e.target.checked)
+                jsx('div', { className: sectionTitleCls, children: 'Notify me via' }),
+                jsxs('label', {
+                  className: checkRowCls,
+                  children: [
+                    jsx('input', {
+                      type: 'checkbox', checked: notifyOn,
+                      onChange: e => setNotifyOn(e.target.checked)
+                    }),
+                    'Arrival notifications — Hermes tells me when a relay message lands'
+                  ]
                 }),
-                'Hermes app session (desktop / mobile)'
-              ]
-            }),
-            jsxs('label', {
-              className: 'flex items-center gap-2',
-              children: [
-                jsx('input', {
-                  type: 'checkbox', checked: notifyTelegram,
-                  onChange: e => setNotifyTelegram(e.target.checked)
+                jsxs('label', {
+                  className: checkRowCls,
+                  children: [
+                    jsx('input', {
+                      type: 'checkbox', checked: notifyLocal,
+                      onChange: e => setNotifyLocal(e.target.checked)
+                    }),
+                    'Hermes app session (desktop / mobile)'
+                  ]
                 }),
-                'Telegram (my DM with my agent)'
-              ]
-            }),
-            notifyTelegram
-              ? jsx('input', {
-                  className: inputCls, value: notifyChatId,
-                  onChange: e => setNotifyChatId(e.target.value),
-                  placeholder: 'Telegram chat id (optional — blank uses your Hermes home channel)'
+                jsxs('label', {
+                  className: checkRowCls,
+                  children: [
+                    jsx('input', {
+                      type: 'checkbox', checked: notifyTelegram,
+                      onChange: e => setNotifyTelegram(e.target.checked)
+                    }),
+                    'Telegram (my DM with my agent)'
+                  ]
+                }),
+                notifyTelegram
+                  ? jsx('input', {
+                      className: fieldCls, value: notifyChatId,
+                      onChange: e => setNotifyChatId(e.target.value),
+                      placeholder: 'Telegram chat id (optional — blank uses your Hermes home channel)'
+                    })
+                  : null,
+                jsx('div', {
+                  className: 'text-xs text-(--ui-text-tertiary)',
+                  children: 'Every ticked target gets the ping. Needs allow_gateway_injection: true for hermes-relay in your Hermes profile config.'
                 })
-              : null,
-            jsx('div', {
-              className: 'text-(--ui-text-tertiary)',
-              children: 'Every ticked target gets the ping. Needs allow_gateway_injection: true for hermes-relay in your Hermes profile config.'
+              ]
             }),
             jsx('button', {
-              type: 'button', className: btnCls,
+              type: 'button', className: primaryBtnCls + ' self-start',
               onClick: () =>
                 act(() => {
                   const targets = []
@@ -1045,38 +1078,58 @@ function RelayPage() {
                 }),
               children: 'Save settings'
             }),
-            jsx('div', { className: 'text-(--ui-text-tertiary)', children: 'Bind/port changes need a daemon restart (hermes-relay daemon stop && hermes-relay daemon start).' }),
-            jsx('div', { className: sectionTitleCls, children: 'My Relay ID — share this to be added' }),
-            jsx('pre', {
-              className: 'whitespace-pre-wrap break-all text-(--ui-text-secondary)',
-              children: state.relay_id || (state.account && state.account.relay_id) || ''
-            }),
-            jsx('div', { className: 'text-(--ui-text-tertiary)', children: 'People add you by this ID — no IP address changes hands. Your daemon publishes its signed endpoint record to the DHT while it runs.' }),
-            jsx('div', { className: sectionTitleCls, children: 'My invite (fallback)' }),
-            jsx('pre', {
-              className: 'whitespace-pre-wrap break-all text-(--ui-text-secondary)',
-              children: state.invite
-            }),
-            jsx('div', { className: sectionTitleCls, children: 'Export' }),
-            jsx('button', {
-              type: 'button', className: btnCls,
-              onClick: () =>
-                act(async () => {
-                  const data = await rest('/export?format=json')
-                  host.notify({ kind: 'info', message: 'Relay export is in your clipboard-free zone: use the CLI `hermes-relay export` to save it to a file.' })
-                  console.log(data.export)
+            jsx('div', { className: 'text-xs text-(--ui-text-tertiary)', children: 'Bind/port changes need a daemon restart (hermes-relay daemon stop && hermes-relay daemon start).' }),
+            jsxs('div', {
+              className: cardCls,
+              children: [
+                jsx('div', { className: sectionTitleCls, children: 'My Relay ID — share this to be added' }),
+                jsx('pre', {
+                  className: preCls,
+                  children: state.relay_id || (state.account && state.account.relay_id) || ''
                 }),
-              children: 'Export chats (JSON)'
+                jsx('div', { className: 'text-xs text-(--ui-text-tertiary)', children: 'People add you by this ID — no IP address changes hands. Your daemon publishes its signed endpoint record to the DHT while it runs.' })
+              ]
             }),
-            jsx('div', { className: sectionTitleCls, children: 'Danger zone' }),
-            jsx('button', {
-              type: 'button', className: btnCls,
-              onClick: () => {
-                if (window.confirm('Delete the whole hermes-relay account? Keys, contacts and messages are wiped.')) {
-                  act(() => post('/delete', { confirm: true }))
-                }
-              },
-              children: 'Delete account…'
+            jsxs('div', {
+              className: cardCls,
+              children: [
+                jsx('div', { className: sectionTitleCls, children: 'My invite (fallback)' }),
+                jsx('pre', {
+                  className: preCls,
+                  children: state.invite
+                })
+              ]
+            }),
+            jsxs('div', {
+              className: cardCls,
+              children: [
+                jsx('div', { className: sectionTitleCls, children: 'Export' }),
+                jsx('button', {
+                  type: 'button', className: btnCls + ' self-start',
+                  onClick: () =>
+                    act(async () => {
+                      const data = await rest('/export?format=json')
+                      host.notify({ kind: 'info', message: 'Relay export is in your clipboard-free zone: use the CLI `hermes-relay export` to save it to a file.' })
+                      console.log(data.export)
+                    }),
+                  children: 'Export chats (JSON)'
+                })
+              ]
+            }),
+            jsxs('div', {
+              className: dangerCardCls,
+              children: [
+                jsx('div', { className: sectionTitleCls, children: 'Danger zone' }),
+                jsx('button', {
+                  type: 'button', className: dangerBtnCls,
+                  onClick: () => {
+                    if (window.confirm('Delete the whole hermes-relay account? Keys, contacts and messages are wiped.')) {
+                      act(() => post('/delete', { confirm: true }))
+                    }
+                  },
+                  children: 'Delete account…'
+                })
+              ]
             })
           ]
         })
