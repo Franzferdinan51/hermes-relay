@@ -77,6 +77,12 @@ hot path.
 To encrypt plaintext `P` from sender S to recipient R:
 
 1. `ss_x = X25519(S.box_secret, R.box_pub)` (raw scalar multiplication).
+   This is the raw RFC 7748 output — NOT the NaCl `crypto_box`
+   shared key, which applies HSalsa20 over the scalarmult result
+   (`crypto_box_beforenm`). Libraries that only expose Box must use
+   their low-level scalarmult binding for this step. (Interop trap
+   found 2026-12-12: a Box-based reading produces a different key
+   and every decryption fails.)
 2. `(kem_ct, ss_pq) = ML-KEM-768.Encaps(R.mlkem_pub)`; `kem_ct` is 1088 B.
 3. `key = HKDF-SHA256(ikm = ss_x ‖ ss_pq, salt = 32 zero bytes,
    info = "hermes-relay/hybrid-kem/v1", len = 32)` (RFC 5869).
@@ -91,7 +97,7 @@ either KEM half holds.
 ## 4. Invite tokens
 
 `hr1_` + base64url(canonical JSON of a public card plus `"v": 1`).
-≈4.5 KB total (the two PQ public keys dominate). Invites contain ONLY
+≈5.9 KB total (the two PQ public keys dominate). Invites contain ONLY
 public material. A receiver MUST validate key lengths (32/32/1184/1952)
 and MUST reject cards lacking PQ material.
 
@@ -119,7 +125,12 @@ nothing else.
 
 `intro`, when present, is the hybrid encryption (§3) to the invite
 holder of a canonical-JSON packet `{"text": "...", "from": sender
-sign_pub, "sig", "pq_sig"}` (dual-signed).
+sign_pub, "sig", "pq_sig"}` (dual-signed). Here `from` is the
+sender's `sign_pub` as a base64url string (not a card), and the dual
+signatures cover the packet's canonical form excluding `sig`/
+`pq_sig`, exactly as in §2 — the same rule as every other signed
+object. (Both points were inference-only before the 2026-12-12
+interop pass; they are stated explicitly now.)
 
 Receiver behavior, in order: per-source rate limit (reference: 10/min);
 blocked sender → drop; malformed card or bad dual signature → drop;
@@ -262,10 +273,10 @@ negotiation and no downgrade path.
 
 | object | typical size |
 |---|---|
-| invite token | ~4.5 KB |
+| invite token | ~5.9 KB (measured 5,880 chars, 2026-12-12) |
 | Relay ID | 82 chars (`hr_` + 64 base32 chars in 16 chunked groups) |
-| contact-request (no intro) | ~5 KB (card + ML-DSA sig) |
-| message envelope | body + ~6 KB overhead (KEM ct + ML-DSA sig inside) |
+| contact-request (no intro) | ~9 KB (card ~4.5 KB + ML-DSA sig ~4.4 KB) |
+| message envelope | body + ~7.8 KB overhead (KEM ct + ML-DSA sig inside) |
 | receipt | ~4.6 KB |
 | endpoint record (§12) | ~9 KB canonical JSON (chunked on the DHT) |
 
