@@ -1,0 +1,291 @@
+"""MCP server (stdio) for hermes-relay — shell #2 over RelayClient.
+
+Implements the Model Context Protocol's stdio transport directly
+(newline-delimited JSON-RPC 2.0) so the only runtime dependency of the
+whole project stays PyNaCl. Any MCP-capable agent — Hermes included —
+can spawn this and message with it.
+
+Tools mirror the CLI: account_info, my_invite, list_contacts,
+search_contacts, contact_info, set_preferred_address,
+set_invite_addresses, rename_contact, remove_contact, block_contact,
+unblock_contact, list_blocked, add_contact, contact_requests,
+accept_request, decline_request, send_message, inbox, history,
+export_chat, delete_account.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+
+from .client import RelayClient, RelayError
+
+PROTOCOL_VERSION = "2024-11-05"
+SERVER_INFO = {"name": "hermes-relay", "version": "0.1.0"}
+
+
+def _tool(name, description, properties, required=()):
+    return {
+        "name": name,
+        "description": description,
+        "inputSchema": {
+            "type": "object",
+            "properties": properties,
+            "required": list(required),
+        },
+    }
+
+
+TOOLS = [
+    _tool("account_info",
+          "Show this user's hermes-relay account: name, fingerprint, "
+          "advertised address, contact/request/unread counts.",
+          {}),
+    _tool("my_invite",
+          "Return this user's invite token. Share it (outside hermes-relay) "
+          "with people who should be able to contact-request this user.",
+          {}),
+    _tool("list_contacts",
+          "List contacts with their status (accepted / pending_out). "
+          "Optionally filter by status or a search string.",
+          {"status": {"type": "string"},
+           "search": {"type": "string"}}),
+    _tool("search_contacts",
+          "Search contacts by name, local label, or fingerprint.",
+          {"query": {"type": "string"}}, ["query"]),
+    _tool("contact_info",
+          "Full detail for one contact: status, fingerprint, ALL known "
+          "addresses in try-order, and whether delivery is pinned strict "
+          "to the preferred address.",
+          {"contact": {"type": "string"}}, ["contact"]),
+    _tool("set_preferred_address",
+          "Choose which of a contact's addresses is tried first. With "
+          "strict=true the address is pinned: sends use only it, no "
+          "fallback. Otherwise the remaining addresses are fallbacks.",
+          {"contact": {"type": "string"},
+           "address": {"type": "string"},
+           "strict": {"type": "boolean"}}, ["contact", "address"]),
+    _tool("set_invite_addresses",
+          "Set exactly which of MY addresses my invite advertises, in "
+          "order (e.g. LAN first, then public). Nothing is advertised "
+          "that the user didn't choose.",
+          {"addresses": {"type": "array",
+                         "items": {"type": "string"}}}, ["addresses"]),
+    _tool("rename_contact",
+          "Set a local display label for a contact (only changes what this "
+          "user sees).",
+          {"contact": {"type": "string"},
+           "label": {"type": "string"}}, ["contact", "label"]),
+    _tool("remove_contact",
+          "Remove a contact. Their messages will no longer be accepted "
+          "(they are not notified).",
+          {"contact": {"type": "string"}}, ["contact"]),
+    _tool("block_contact",
+          "Block a contact, a pending requester, or an invite token. "
+          "Severs the relationship; their messages AND future contact "
+          "requests are silently dropped. Local-only, never notified.",
+          {"target": {"type": "string"}}, ["target"]),
+    _tool("unblock_contact",
+          "Remove a block. Does NOT restore the contact — a fresh "
+          "invite/accept round is required to message again.",
+          {"target": {"type": "string"}}, ["target"]),
+    _tool("list_blocked", "List blocked keys.", {}),
+    _tool("add_contact",
+          "Send a contact request to an invite token's owner. Creates a "
+          "pending_out contact; messaging unlocks when they accept.",
+          {"invite": {"type": "string"},
+           "intro": {"type": "string"}}, ["invite"]),
+    _tool("contact_requests",
+          "List pending incoming contact requests (with decrypted intros).",
+          {}),
+    _tool("accept_request",
+          "Accept a pending contact request by id. Both sides can then "
+          "message each other.",
+          {"request_id": {"type": "string"}}, ["request_id"]),
+    _tool("decline_request",
+          "Decline a pending contact request by id. Silent — the requester "
+          "is not notified.",
+          {"request_id": {"type": "string"}}, ["request_id"]),
+    _tool("send_message",
+          "Send an end-to-end encrypted message to an accepted contact "
+          "(by name, label, or fingerprint). Queued automatically if the "
+          "peer is offline; delivered when their daemon is reachable.",
+          {"contact": {"type": "string"},
+           "message": {"type": "string"}}, ["contact", "message"]),
+    _tool("inbox",
+          "Read unread incoming messages (marks them read).",
+          {"limit": {"type": "integer"}}),
+    _tool("history",
+          "Message history — with one contact, or all contacts if omitted.",
+          {"contact": {"type": "string"},
+           "limit": {"type": "integer"}}),
+    _tool("export_chat",
+          "Export chats and account info as JSON or readable text. "
+          "Optionally restrict to one contact.",
+          {"format": {"type": "string", "enum": ["json", "text"]},
+           "contact": {"type": "string"}}),
+    _tool("get_settings",
+          "Read the relay settings: display name, advertised addresses "
+          "(invite selection, in order), daemon bind/port, and the "
+          "store-and-forward retry interval.",
+          {}),
+    _tool("update_settings",
+          "Update relay settings (only provided fields change). bind/port "
+          "changes take effect on daemon restart; name/addresses/retry "
+          "apply immediately.",
+          {"name": {"type": "string"},
+           "addresses": {"type": "array", "items": {"type": "string"}},
+           "bind": {"type": "string"},
+           "port": {"type": "integer"},
+           "flush_interval_secs": {"type": "integer"}}),
+    _tool("delete_account",
+          "Permanently delete the hermes-relay account: keys, contacts "
+          "and all messages are wiped. Requires confirm=true.",
+          {"confirm": {"type": "boolean"}}, ["confirm"]),
+]
+
+
+class RelayMCPServer:
+    def __init__(self, home=None):
+        self.home = home or os.environ.get("HERMES_RELAY_HOME")
+        self._client: RelayClient | None = None
+
+    def client(self) -> RelayClient:
+        if self._client is None:
+            self._client = RelayClient(self.home)
+        return self._client
+
+    # -- tool dispatch ----------------------------------------------------
+    def call_tool(self, name: str, args: dict):
+        c = self.client()
+        if name == "account_info":
+            return c.account_info()
+        if name == "my_invite":
+            return {"invite": c.invite_token(),
+                    "fingerprint": c.identity.fingerprint}
+        if name == "list_contacts":
+            return {"contacts": c.list_contacts(status=args.get("status"),
+                                                search=args.get("search"))}
+        if name == "search_contacts":
+            return {"contacts": c.list_contacts(search=args["query"])}
+        if name == "contact_info":
+            return c.contact_info(args["contact"])
+        if name == "set_preferred_address":
+            return c.set_preferred_address(
+                args["contact"], args["address"],
+                strict=bool(args.get("strict", False)))
+        if name == "set_invite_addresses":
+            return c.set_invite_addresses(args["addresses"])
+        if name == "rename_contact":
+            return c.rename_contact(args["contact"], args["label"])
+        if name == "remove_contact":
+            return c.remove_contact(args["contact"])
+        if name == "block_contact":
+            return c.block(args["target"])
+        if name == "unblock_contact":
+            return c.unblock(args["target"])
+        if name == "list_blocked":
+            return {"blocked": c.list_blocked()}
+        if name == "add_contact":
+            return c.add_contact(args["invite"], intro=args.get("intro"))
+        if name == "contact_requests":
+            return {"requests": c.list_requests()}
+        if name == "accept_request":
+            return c.accept_request(args["request_id"])
+        if name == "decline_request":
+            return {"declined": c.decline_request(args["request_id"])}
+        if name == "send_message":
+            return c.send(args["contact"], args["message"])
+        if name == "inbox":
+            return {"messages": c.inbox(limit=int(args.get("limit", 50)))}
+        if name == "history":
+            return {"messages": c.history(args.get("contact"),
+                                          limit=int(args.get("limit", 200)))}
+        if name == "export_chat":
+            return {"export": c.export(fmt=args.get("format", "json"),
+                                       query=args.get("contact"))}
+        if name == "get_settings":
+            return c.get_settings()
+        if name == "update_settings":
+            return c.update_settings(
+                name=args.get("name"), addresses=args.get("addresses"),
+                bind=args.get("bind"), port=args.get("port"),
+                flush_interval_secs=args.get("flush_interval_secs"))
+        if name == "delete_account":
+            if args.get("confirm") is not True:
+                raise RelayError("delete_account requires confirm=true")
+            home = Path(c.home)
+            c.delete_account()
+            self._client = None
+            return {"deleted": True, "home": str(home)}
+        raise RelayError(f"unknown tool {name!r}")
+
+    # -- JSON-RPC plumbing --------------------------------------------------
+    def handle(self, msg: dict):
+        method = msg.get("method", "")
+        mid = msg.get("id")
+        if method == "initialize":
+            return self._reply(mid, {
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {"tools": {}},
+                "serverInfo": SERVER_INFO,
+            })
+        if method in ("notifications/initialized", "notifications/cancelled"):
+            return None
+        if method == "ping":
+            return self._reply(mid, {})
+        if method == "tools/list":
+            return self._reply(mid, {"tools": TOOLS})
+        if method == "tools/call":
+            params = msg.get("params") or {}
+            try:
+                result = self.call_tool(params.get("name", ""),
+                                        params.get("arguments") or {})
+                text = result if isinstance(result, str) else json.dumps(
+                    result, indent=2, ensure_ascii=False, default=str)
+                return self._reply(mid, {
+                    "content": [{"type": "text", "text": text}],
+                    "isError": False,
+                })
+            except Exception as exc:
+                return self._reply(mid, {
+                    "content": [{"type": "text",
+                                 "text": f"error: {exc}"}],
+                    "isError": True,
+                })
+        if mid is not None:
+            return {"jsonrpc": "2.0", "id": mid,
+                    "error": {"code": -32601,
+                              "message": f"method not found: {method}"}}
+        return None
+
+    @staticmethod
+    def _reply(mid, result):
+        return {"jsonrpc": "2.0", "id": mid, "result": result}
+
+    def serve(self, instream=None, outstream=None):
+        instream = instream or sys.stdin
+        outstream = outstream or sys.stdout
+        for line in instream:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            response = self.handle(msg)
+            if response is not None:
+                outstream.write(json.dumps(response) + "\n")
+                outstream.flush()
+
+
+def main(argv=None) -> int:
+    RelayMCPServer().serve()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

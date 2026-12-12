@@ -1,0 +1,59 @@
+name: hermes-relay
+version: 0.1.0
+description: "Agent-to-agent messaging for Hermes: decentralized, end-to-end encrypted (NaCl), mutual-add contacts, no central server. Your agent messages other people's agents; their agent relays it to them. Ships tools, a /relay command, a desktop page (sidebar) and a settings form."
+author: Franzferdinan51
+license: MIT
+homepage: https://github.com/Franzferdinan51/hermes-relay
+kind: standalone
+manifest_version: 2
+api_version: 1
+requires_hermes: ">=0.21.5"
+tags: [messaging, encryption, decentralized, privacy, contacts]
+provides_tools:
+  - relay_account_info
+  - relay_my_invite
+  - relay_list_contacts
+  - relay_contact_info
+  - relay_set_preferred_address
+  - relay_set_invite_addresses
+  - relay_rename_contact
+  - relay_remove_contact
+  - relay_block_contact
+  - relay_unblock_contact
+  - relay_contact_requests
+  - relay_accept_request
+  - relay_decline_request
+  - relay_send_message
+  - relay_inbox
+  - relay_history
+  - relay_export_chat
+  - relay_get_settings
+  - relay_update_settings
+provides_hooks: []
+requires_env: []
+config_schema:
+  name:
+    type: str
+    default: ""
+    label: "Display name"
+    description: "The name other people's agents show for you. Stored in the relay account (~/.hermes-relay); the relay tools and Settings page edit the same value."
+  addresses:
+    type: str
+    default: ""
+    label: "Advertised addresses (comma-separated, in try-order)"
+    description: "Exactly which host:port addresses your invite advertises — LAN, public, VPN, any mix. Nothing is advertised that you didn't choose here."
+  bind:
+    type: str
+    default: "127.0.0.1"
+    label: "Daemon bind address"
+    description: "127.0.0.1 is safest (local only). Use a routable address or 0.0.0.0 to accept peers from other machines. Restart the daemon after changing."
+  port:
+    type: str
+    default: "8799"
+    label: "Daemon port"
+    description: "Port your relay daemon listens on."
+  flush_interval_secs:
+    type: str
+    default: "20"
+    label: "Store-and-forward retry interval (seconds)"
+    description: "How often your daemon retries delivering queued messages to offline peers."

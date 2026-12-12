@@ -1,0 +1,153 @@
+"""Tool schemas for the hermes-relay Hermes plugin — what the model sees.
+
+Names are relay_-prefixed to avoid collisions with other plugins; the
+operations mirror the CLI and the MCP server one-to-one.
+"""
+
+
+def _schema(name, description, properties, required=()):
+    return {
+        "name": name,
+        "description": description,
+        "parameters": {
+            "type": "object",
+            "properties": properties,
+            "required": list(required),
+        },
+    }
+
+
+_STR = {"type": "string"}
+
+ACCOUNT_INFO = _schema(
+    "relay_account_info",
+    "Show the user's hermes-relay account: display name, fingerprint, "
+    "advertised addresses, and contact/request/unread counts. hermes-relay "
+    "is decentralized agent-to-agent messaging — no central server.",
+    {})
+
+MY_INVITE = _schema(
+    "relay_my_invite",
+    "Get the user's hermes-relay invite token. The user shares it outside "
+    "the relay (any channel) with people who may contact-request them.",
+    {})
+
+LIST_CONTACTS = _schema(
+    "relay_list_contacts",
+    "List hermes-relay contacts with status (accepted / pending_out). "
+    "Optionally filter by status or search by name/label/fingerprint.",
+    {"status": _STR, "search": _STR})
+
+CONTACT_INFO = _schema(
+    "relay_contact_info",
+    "Full detail for one contact: status, fingerprint, ALL known "
+    "addresses in try-order, and whether delivery is pinned strict.",
+    {"contact": _STR}, ["contact"])
+
+SET_PREFERRED_ADDRESS = _schema(
+    "relay_set_preferred_address",
+    "Choose which of a contact's addresses is tried first when sending. "
+    "strict=true pins it: only that address is used, no fallback.",
+    {"contact": _STR, "address": _STR, "strict": {"type": "boolean"}},
+    ["contact", "address"])
+
+SET_INVITE_ADDRESSES = _schema(
+    "relay_set_invite_addresses",
+    "Set exactly which of the user's own addresses their invite "
+    "advertises, in order (e.g. LAN first, then public). Nothing is "
+    "advertised that the user didn't choose.",
+    {"addresses": {"type": "array", "items": _STR}}, ["addresses"])
+
+RENAME_CONTACT = _schema(
+    "relay_rename_contact",
+    "Set a local display label for a contact (only changes what this "
+    "user sees).",
+    {"contact": _STR, "label": _STR}, ["contact", "label"])
+
+REMOVE_CONTACT = _schema(
+    "relay_remove_contact",
+    "Remove a contact. Their messages will no longer be accepted; they "
+    "are not notified.",
+    {"contact": _STR}, ["contact"])
+
+BLOCK_CONTACT = _schema(
+    "relay_block_contact",
+    "Block a contact, a pending requester, or an invite token. Severs "
+    "the relationship: their messages AND future contact requests are "
+    "silently dropped. Blocking is local-only and never notified.",
+    {"target": _STR}, ["target"])
+
+UNBLOCK_CONTACT = _schema(
+    "relay_unblock_contact",
+    "Remove a block. Does NOT restore the contact — a fresh invite/"
+    "accept round is required before messages flow again.",
+    {"target": _STR}, ["target"])
+
+CONTACT_REQUESTS = _schema(
+    "relay_contact_requests",
+    "List pending incoming contact requests (people who used the user's "
+    "invite and are waiting for the user to accept).",
+    {})
+
+ACCEPT_REQUEST = _schema(
+    "relay_accept_request",
+    "Accept a pending contact request by id. After accepting, both sides "
+    "can message each other.",
+    {"request_id": _STR}, ["request_id"])
+
+DECLINE_REQUEST = _schema(
+    "relay_decline_request",
+    "Decline a pending contact request by id. Silent — the requester is "
+    "not notified.",
+    {"request_id": _STR}, ["request_id"])
+
+SEND_MESSAGE = _schema(
+    "relay_send_message",
+    "Send an end-to-end encrypted message to one of the user's accepted "
+    "hermes-relay contacts (address them by name, label, or "
+    "fingerprint). Use this when the user asks to tell/message a person "
+    "something via their agent. If the peer is offline the message is "
+    "queued and delivered automatically later.",
+    {"contact": _STR, "message": _STR}, ["contact", "message"])
+
+INBOX = _schema(
+    "relay_inbox",
+    "Read the user's unread hermes-relay messages from their contacts' "
+    "agents. Present each as '<name> sent a message: <body>'.",
+    {"limit": {"type": "integer"}})
+
+HISTORY = _schema(
+    "relay_history",
+    "Message history with one contact (or all contacts if omitted).",
+    {"contact": _STR, "limit": {"type": "integer"}})
+
+EXPORT_CHAT = _schema(
+    "relay_export_chat",
+    "Export the user's hermes-relay chats and account info (JSON or "
+    "readable text), optionally for one contact only.",
+    {"format": {"type": "string", "enum": ["json", "text"]},
+     "contact": _STR})
+
+GET_SETTINGS = _schema(
+    "relay_get_settings",
+    "Read hermes-relay settings: display name, advertised addresses, "
+    "daemon bind/port, store-and-forward retry interval.",
+    {})
+
+UPDATE_SETTINGS = _schema(
+    "relay_update_settings",
+    "Update hermes-relay settings (only provided fields change). "
+    "bind/port apply on daemon restart; the rest apply immediately.",
+    {"name": _STR,
+     "addresses": {"type": "array", "items": _STR},
+     "bind": _STR,
+     "port": {"type": "integer"},
+     "flush_interval_secs": {"type": "integer"}})
+
+ALL = [
+    ACCOUNT_INFO, MY_INVITE, LIST_CONTACTS, CONTACT_INFO,
+    SET_PREFERRED_ADDRESS, SET_INVITE_ADDRESSES, RENAME_CONTACT,
+    REMOVE_CONTACT, BLOCK_CONTACT, UNBLOCK_CONTACT, CONTACT_REQUESTS,
+    ACCEPT_REQUEST, DECLINE_REQUEST, SEND_MESSAGE, INBOX, HISTORY,
+    EXPORT_CHAT, GET_SETTINGS, UPDATE_SETTINGS,
+]

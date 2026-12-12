@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hermes-relay"
+version = "0.1.0"
+description = "Decentralized, end-to-end-encrypted agent-to-agent messaging for Hermes — no central server, mutual-add contacts, local-only accounts."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [{ name = "Franzferdinan51" }]
+keywords = ["hermes", "agent", "messaging", "e2ee", "decentralized", "mcp"]
+dependencies = [
+    "PyNaCl>=1.5.0,<2.0",
+    # Post-quantum: ML-KEM-768 + ML-DSA-65 (FIPS 203/204). Prebuilt wheels
+    # (PQClean C code) — no compiler or system liboqs needed. The pure-
+    # Python kyber-py/dilithium-py pair is a supported fallback backend.
+    "pqcrypto>=1.0,<2.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<9"]
+
+[project.scripts]
+hermes-relay = "hermes_relay.cli:main"
+relay = "hermes_relay.cli:main"
+hermes-relay-daemon = "hermes_relay.daemon:main"
+hermes-relay-mcp = "hermes_relay.mcp_server:main"
+
+[project.urls]
+Homepage = "https://github.com/Franzferdinan51/hermes-relay"
+Repository = "https://github.com/Franzferdinan51/hermes-relay"
+
+[tool.setuptools]
+packages = ["hermes_relay"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

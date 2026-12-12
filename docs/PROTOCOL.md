@@ -1,0 +1,260 @@
+# hermes-relay wire protocol — v1
+
+This spec is precise enough to implement a compatible client from
+scratch. Reference implementation: the Python package in this repo.
+
+Design lineage: the identity-without-a-registry, store-and-forward
+courier, and copy/paste-invite patterns follow
+[BitChat](https://github.com/permissionlesstech/bitchat) (Unlicense;
+patterns credited, implementation original). Deliberate differences:
+transport is IP (not Bluetooth mesh), the mutual-add gate is stricter
+than open mesh channels, and signatures/KEM are hybrid classical+PQ
+rather than Noise sessions.
+
+## 1. Identity
+
+An identity is four keypairs, generated locally, never registered
+anywhere:
+
+| key | algorithm | public | secret |
+|---|---|---|---|
+| sign | Ed25519 | 32 B | 32 B seed |
+| box | X25519 | 32 B | 32 B |
+| kem | ML-KEM-768 (FIPS 203) | 1184 B | 2400 B |
+| dsa | ML-DSA-65 (FIPS 204) | 1952 B | 4032 B |
+
+**Fingerprint** (human comparison): `SHA-256(sign_pub ‖ box_pub ‖
+mlkem_pub ‖ mldsa_pub)`, base32, first 20 chars grouped `XXXX-XXXX-
+XXXX-XXXX-XXXX`.
+
+**Public card** — the only identity material that ever travels:
+
+```json
+{
+  "name": "Alice",
+  "sign_pub": "<b64url>", "box_pub": "<b64url>",
+  "mlkem_pub": "<b64url>", "mldsa_pub": "<b64url>",
+  "addresses": ["192.168.1.20:8799", "203.0.113.7:8799"],
+  "address": "192.168.1.20:8799"
+}
+```
+
+`addresses` is the ordered candidate list; `address` duplicates the
+first entry for simple consumers. All encodings in this protocol are
+base64url **without padding** (decoders must tolerate missing padding).
+
+## 2. Canonical form & dual signatures
+
+Everything signed is signed over **canonical JSON**: UTF-8,
+`sort_keys=true`, separators `(",", ":")`, no ASCII escaping, of the
+object **excluding** the `sig` and `pq_sig` fields.
+
+Every signed object carries BOTH:
+
+- `sig` — Ed25519 signature over the canonical bytes.
+- `pq_sig` — ML-DSA-65 signature over the same canonical bytes.
+
+Verifiers MUST require both, against the signer's `sign_pub` and
+`mldsa_pub`. An object with either signature missing or invalid is
+invalid — there is no classical-only fallback. This is the
+downgrade-resistance property: because v1 identities always carry
+ML-DSA keys, a stripped PQ signature cannot verify.
+
+ML-DSA-65 signatures are 3309 B (~4.4 KB base64) — they ride *inside*
+encrypted payloads or on small control objects, never per-packet on a
+hot path.
+
+## 3. Hybrid encryption
+
+To encrypt plaintext `P` from sender S to recipient R:
+
+1. `ss_x = X25519(S.box_secret, R.box_pub)` (raw scalar multiplication).
+2. `(kem_ct, ss_pq) = ML-KEM-768.Encaps(R.mlkem_pub)`; `kem_ct` is 1088 B.
+3. `key = HKDF-SHA256(ikm = ss_x ‖ ss_pq, salt = 32 zero bytes,
+   info = "hermes-relay/hybrid-kem/v1", len = 32)` (RFC 5869).
+4. `ct = XSalsa20-Poly1305-Encrypt(key, P)` with a random 24 B nonce
+   (NaCl SecretBox wire format: nonce ‖ ciphertext).
+
+The encrypted blob on the wire is `{"kem_ct": b64, "ct": b64}`.
+Decryption reverses: decapsulate with `R.kem_secret`, recompute `ss_x`
+from `R.box_secret` and `S.box_pub`, derive, open. Security holds if
+either KEM half holds.
+
+## 4. Invite tokens
+
+`hr1_` + base64url(canonical JSON of a public card plus `"v": 1`).
+≈4.5 KB total (the two PQ public keys dominate). Invites contain ONLY
+public material. A receiver MUST validate key lengths (32/32/1184/1952)
+and MUST reject cards lacking PQ material.
+
+An invite advertises exactly the addresses its owner selected, in the
+owner's chosen order. Senders try candidates in order (§7).
+
+## 5. Endpoints
+
+All peer traffic is `POST` of a JSON object to `http://<address><path>`
+(the transport seam — §9 — is address-scheme based; v1 implements
+`host:port` → HTTP). `GET /health` returns `{"ok": true, "v": 1}` and
+nothing else.
+
+### 5.1 `POST /v1/contact-request` — the only unauthenticated surface
+
+```json
+{
+  "v": 1, "type": "contact_request",
+  "from": { ...sender public card... },
+  "ts": 1734044400.0,
+  "intro": {"kem_ct": "...", "ct": "..."},          // optional
+  "sig": "...", "pq_sig": "..."
+}
+```
+
+`intro`, when present, is the hybrid encryption (§3) to the invite
+holder of a canonical-JSON packet `{"text": "...", "from": sender
+sign_pub, "sig", "pq_sig"}` (dual-signed).
+
+Receiver behavior, in order: per-source rate limit (reference: 10/min);
+blocked sender → drop; malformed card or bad dual signature → drop;
+already a contact → treat as address refresh; pending inbox full
+(reference cap: 200) → drop; otherwise store in the pending inbox.
+**Every outcome — stored or dropped — returns the identical
+`202 {"status": "accepted"}`.** Admission must be indistinguishable
+from rejection: a requester learns nothing from the response about
+whether they were stored, blocked, rate-limited, or invalid. (The
+same generic-`202` rule covers §5.2 and §5.3 failures; all three peer
+endpoints are rate-limited per source BEFORE any signature work, so
+unauthenticated callers can't force expensive verification.)
+
+A request confers NOTHING until the human accepts it locally. Accepting
+creates an `accepted` contact and triggers a contact-accept (§5.2);
+declining is silent (no notification is ever sent).
+
+### 5.2 `POST /v1/contact-accept`
+
+```json
+{ "v": 1, "type": "contact_accept", "from": { ...card... },
+  "ts": ..., "sig": "...", "pq_sig": "..." }
+```
+
+Honored ONLY if the sender is a `pending_out` contact (i.e., we asked
+them) and both signatures verify; then the contact becomes `accepted`
+(and the card refreshes addresses/keys). All other cases: dropped with
+the same generic `202`.
+
+### 5.3 `POST /v1/message`
+
+```json
+{
+  "v": 1, "type": "message",
+  "from": "<sender sign_pub>", "to": "<recipient sign_pub>",
+  "kem_ct": "...", "ct": "..."
+}
+```
+
+The decrypted plaintext of `ct` is a canonical-JSON packet:
+
+```json
+{ "payload": {"id": "<uuid hex>", "ts": 1734044400.0,
+              "body": "...", "from_name": "Alice"},
+  "sig": "...", "pq_sig": "..." }
+```
+
+(signatures over the payload object alone.)
+
+Receiver behavior: sender blocked, unknown, or not `accepted` → drop;
+`to` mismatch → drop; decrypt/verify failure → drop; duplicate `id` →
+drop (replay guard; the id is the store's primary key). **Every
+failure returns `202 {"status": "accepted"}` with nothing stored and no
+receipt.** Success stores the ciphertext and returns:
+
+```json
+200 {"receipt": {"msg_id": "<id>", "ts": ..., "by": "<recipient sign_pub>",
+                 "sig": "...", "pq_sig": "..."}}
+```
+
+(signatures over the receipt object.) A sender marks a message
+delivered ONLY on a `200` whose receipt dual-verifies against the
+contact's keys and names the message id.
+
+### 5.4 Store-and-forward
+
+Sending to an unreachable peer queues the envelope locally (with its
+wire ciphertext). The sender's daemon retries queued envelopes on a
+configurable interval (default 20 s) using the contact's address
+selection (§7), until a valid receipt arrives. Accept notifications
+(§5.2) retry the same way. Retries are unbounded in v1; the queue is
+the sender's local problem and never visible to the network.
+
+## 6. Blocking
+
+Blocking is a purely local state (a blocklist keyed by `sign_pub`); it
+is never transmitted. Its wire-visible effect is defined here so
+implementations agree: a blocked key's contact-requests and messages
+are dropped under the same generic-`202` behavior as every other
+failure, and no receipt is ever issued to them. Unblocking removes the
+blocklist entry only; it does not recreate a contact.
+
+## 7. Address selection semantics
+
+- A contact record holds the ordered candidate list from its card.
+- Delivery tries candidates **in order** until one returns any HTTP
+  response (a response — even a drop-`202` — means "that daemon
+  answered"; unreachable means try the next).
+- A user may reorder the list by choosing a **preferred** address
+  (moved to the front). Fallback still applies.
+- A user may **pin strict**: delivery tries ONLY the first address.
+- A sender's own invite contains exactly the addresses the owner
+  selected, in the owner's order. Implementations MUST NOT add
+  addresses the owner didn't choose (no auto-discovered LAN addresses,
+  no relay-injected candidates).
+
+## 8. At-rest requirements (local, normative for interop of exports)
+
+- Message bodies MUST NOT be stored in plaintext. Received messages
+  are stored as their wire blob (`kem_ct`+`ct`); sent messages as a
+  local AEAD ciphertext under a key held only in the keyfile.
+- Private keys MUST live in a file with owner-only permissions
+  (0600) — or an OS keychain of equivalent restriction.
+- Exports are the only sanctioned plaintext path, and are local-only,
+  user-initiated operations.
+
+## 9. Transport interface (for future transports)
+
+The protocol above the transport is transport-agnostic. A transport
+provides exactly:
+
+```
+send(address: string, path: string, payload: json) ->
+    (http_like_status: int, body: json | None) | (None, None)  # unreachable
+```
+
+and a receive side that hands parsed JSON objects to the same three
+handlers (`contact-request`, `contact-accept`, `message`). v1 ships
+one implementation: `host:port` → HTTP POST (the scheme registry in
+`hermes_relay/transport.py` maps address prefixes to transports).
+
+**Considered and dropped: BLE mesh** (BitChat-style). Envelopes are
+self-contained JSON and a BLE transport could fragment them over GATT,
+but the idea was dropped on 2026-12-11: most agents are
+internet-connected anyway, so IP reachability is the standing
+assumption. Platform reality backed that up (CoreBluetooth background
+limits on iOS, Android runtime permissions, inconsistent desktop
+stacks). The transport interface remains, so the door is open — but no
+BLE work is planned.
+
+## 10. Versioning
+
+`v` is the protocol version (1). Peers MUST ignore unknown fields,
+and MUST reject invites, requests, accepts, and envelopes whose `v`
+does not match a version they implement. A future version that
+changes signature or KEM requirements MUST bump `v` — there is no
+negotiation and no downgrade path.
+
+## 11. Sizes (for implementers)
+
+| object | typical size |
+|---|---|
+| invite token | ~4.5 KB |
+| contact-request (no intro) | ~5 KB (card + ML-DSA sig) |
+| message envelope | body + ~6 KB overhead (KEM ct + ML-DSA sig inside) |
+| receipt | ~4.6 KB |

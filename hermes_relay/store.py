@@ -1,0 +1,398 @@
+"""Local SQLite store.
+
+Security invariant: **message bodies are only ever stored as ciphertext.**
+Received messages keep their wire ciphertext (hybrid X25519 + ML-KEM,
+decryptable only with our private keys). Sent messages keep a local ciphertext
+(SecretBox under the local data key from the keyfile). Plaintext exists only
+in memory at send/read time and in exports the user explicitly requests.
+
+Contact lifecycle:
+  pending_out  — we sent a contact request, awaiting their accept
+  (requests table) pending_in — they asked us, awaiting our decision
+  accepted     — both sides hold each other's keys; messaging allowed
+  blocked      — blocklist row; relationship severed, everything dropped
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+import uuid
+from pathlib import Path
+
+from .crypto import fingerprint_of
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS contacts (
+    sign_pub   TEXT PRIMARY KEY,
+    box_pub    TEXT NOT NULL,
+    mlkem_pub  TEXT NOT NULL DEFAULT '',   -- ML-KEM-768 public (PQ KEM half)
+    mldsa_pub  TEXT NOT NULL DEFAULT '',   -- ML-DSA-65 public (PQ sig half)
+    name       TEXT NOT NULL DEFAULT '',
+    label      TEXT NOT NULL DEFAULT '',
+    address    TEXT NOT NULL DEFAULT '',   -- primary (first candidate)
+    addresses  TEXT NOT NULL DEFAULT '[]', -- JSON list, tried in order
+    pinned     INTEGER NOT NULL DEFAULT 0, -- 1 = strict: only addresses[0]
+    status     TEXT NOT NULL DEFAULT 'accepted',  -- accepted | pending_out
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS requests (
+    id         TEXT PRIMARY KEY,
+    sign_pub   TEXT NOT NULL,
+    box_pub    TEXT NOT NULL,
+    mlkem_pub  TEXT NOT NULL DEFAULT '',
+    mldsa_pub  TEXT NOT NULL DEFAULT '',
+    name       TEXT NOT NULL DEFAULT '',
+    address    TEXT NOT NULL DEFAULT '',
+    addresses  TEXT NOT NULL DEFAULT '[]',
+    intro_ct   TEXT,
+    created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS blocklist (
+    sign_pub   TEXT PRIMARY KEY,
+    name       TEXT NOT NULL DEFAULT '',
+    label      TEXT NOT NULL DEFAULT '',
+    blocked_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS messages (
+    id          TEXT PRIMARY KEY,
+    peer        TEXT NOT NULL,          -- peer sign_pub
+    peer_box    TEXT,                   -- peer box_pub snapshot (decrypt after removal)
+    direction   TEXT NOT NULL,          -- 'in' | 'out'
+    wire_ct     TEXT,                   -- received: NaCl Box ciphertext
+    local_ct    TEXT,                   -- sent: SecretBox ciphertext (local key)
+    ts          REAL NOT NULL,
+    status      TEXT NOT NULL DEFAULT 'queued',  -- in: unread|read ; out: queued|delivered
+    receipt_sig TEXT
+);
+CREATE TABLE IF NOT EXISTS pending_accepts (
+    sign_pub   TEXT PRIMARY KEY,        -- peer we accepted; notify until acked
+    address    TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_messages_peer ON messages(peer, ts);
+"""
+
+
+class Store:
+    def __init__(self, db_path: Path):
+        self.db_path = Path(db_path)
+        # The daemon serves requests on handler threads while its flush
+        # thread writes; sqlite's serialized mode + this lock keep the
+        # shared connection safe.
+        self.conn = sqlite3.connect(str(self.db_path),
+                                    check_same_thread=False, timeout=30.0)
+        self.conn.row_factory = sqlite3.Row
+        # The daemon and the owner's client hold separate connections to
+        # the same file; WAL + a long busy timeout keep concurrent
+        # writers (handler threads, flush loop, CLI) from ever surfacing
+        # "database is locked".
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA busy_timeout=30000")
+        self.conn.executescript(SCHEMA)
+        self.conn.commit()
+
+    def close(self):
+        self.conn.close()
+
+    # ------------------------------------------------------------------
+    # contacts
+    # ------------------------------------------------------------------
+    def upsert_contact(self, *, sign_pub, box_pub, name="", label=None,
+                       address="", addresses=None, status="accepted",
+                       mlkem_pub="", mldsa_pub=""):
+        addrs = [a for a in (addresses or []) if a]
+        if not addrs and address:
+            addrs = [address]
+        primary = addrs[0] if addrs else ""
+        now = time.time()
+        row = self.conn.execute(
+            "SELECT * FROM contacts WHERE sign_pub=?", (sign_pub,)).fetchone()
+        if row:
+            self.conn.execute(
+                "UPDATE contacts SET box_pub=?, mlkem_pub=?, mldsa_pub=?,"
+                " name=?, address=?, addresses=?, status=?, updated_at=?"
+                " WHERE sign_pub=?",
+                (box_pub, mlkem_pub or row["mlkem_pub"],
+                 mldsa_pub or row["mldsa_pub"], name or row["name"],
+                 primary or row["address"],
+                 json.dumps(addrs) if addrs else row["addresses"],
+                 status, now, sign_pub))
+            if label is not None:
+                self.conn.execute(
+                    "UPDATE contacts SET label=? WHERE sign_pub=?",
+                    (label, sign_pub))
+        else:
+            self.conn.execute(
+                "INSERT INTO contacts(sign_pub, box_pub, mlkem_pub,"
+                " mldsa_pub, name, label, address, addresses, status,"
+                " created_at, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (sign_pub, box_pub, mlkem_pub, mldsa_pub, name, label or "",
+                 primary, json.dumps(addrs), status, now, now))
+        self.conn.commit()
+        return self.get_contact(sign_pub)
+
+    @staticmethod
+    def _with_addresses(row_dict: dict) -> dict:
+        try:
+            addrs = json.loads(row_dict.get("addresses") or "[]")
+        except Exception:
+            addrs = []
+        if not addrs and row_dict.get("address"):
+            addrs = [row_dict["address"]]
+        row_dict["addresses"] = addrs
+        return row_dict
+
+    def get_contact(self, sign_pub: str):
+        row = self.conn.execute(
+            "SELECT * FROM contacts WHERE sign_pub=?", (sign_pub,)).fetchone()
+        return self._with_addresses(dict(row)) if row else None
+
+    def list_contacts(self, status: str | None = None, search: str | None = None):
+        rows = self.conn.execute("SELECT * FROM contacts ORDER BY name, label")
+        out = []
+        for row in rows:
+            contact = self._with_addresses(dict(row))
+            contact["fingerprint"] = fingerprint_of(
+                contact["sign_pub"], contact["box_pub"],
+                contact.get("mlkem_pub", ""), contact.get("mldsa_pub", ""))
+            contact["display"] = contact["label"] or contact["name"] or \
+                contact["fingerprint"]
+            if status and contact["status"] != status:
+                continue
+            if search:
+                hay = " ".join([contact["name"], contact["label"],
+                                contact["fingerprint"],
+                                contact["sign_pub"]]).lower()
+                if search.lower() not in hay:
+                    continue
+            out.append(contact)
+        return out
+
+    def resolve_contact(self, query: str):
+        """Find one contact by fingerprint, name, label, or sign_pub."""
+        matches = self.list_contacts(search=query)
+        exact = [c for c in matches
+                 if query in (c["fingerprint"], c["sign_pub"], c["label"],
+                              c["name"])]
+        if len(exact) == 1:
+            return exact[0]
+        if len(matches) == 1:
+            return matches[0]
+        return None
+
+    def set_preferred_address(self, sign_pub: str, address: str,
+                              strict: bool = False) -> dict | None:
+        """Move *address* to the front of the contact's candidate list.
+        With strict=True, delivery uses ONLY that address (no fallback)."""
+        contact = self.get_contact(sign_pub)
+        if not contact:
+            return None
+        addrs = list(contact["addresses"])
+        if address not in addrs:
+            addrs.insert(0, address)
+        else:
+            addrs.remove(address)
+            addrs.insert(0, address)
+        self.conn.execute(
+            "UPDATE contacts SET addresses=?, address=?, pinned=?,"
+            " updated_at=? WHERE sign_pub=?",
+            (json.dumps(addrs), addrs[0], 1 if strict else 0, time.time(),
+             sign_pub))
+        self.conn.commit()
+        return self.get_contact(sign_pub)
+
+    def rename_contact(self, sign_pub: str, label: str) -> bool:
+        cur = self.conn.execute(
+            "UPDATE contacts SET label=?, updated_at=? WHERE sign_pub=?",
+            (label, time.time(), sign_pub))
+        # Labels also apply to blocked entries (display only).
+        self.conn.execute(
+            "UPDATE blocklist SET label=? WHERE sign_pub=?", (label, sign_pub))
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def remove_contact(self, sign_pub: str) -> bool:
+        cur = self.conn.execute(
+            "DELETE FROM contacts WHERE sign_pub=?", (sign_pub,))
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # pending-in requests
+    # ------------------------------------------------------------------
+    def add_request(self, *, sign_pub, box_pub, name="", address="",
+                    addresses=None, intro_ct=None, mlkem_pub="",
+                    mldsa_pub="") -> str:
+        addrs = [a for a in (addresses or []) if a]
+        if not addrs and address:
+            addrs = [address]
+        primary = addrs[0] if addrs else ""
+        existing = self.conn.execute(
+            "SELECT id FROM requests WHERE sign_pub=?", (sign_pub,)).fetchone()
+        if existing:  # refresh, don't duplicate
+            self.conn.execute(
+                "UPDATE requests SET box_pub=?, mlkem_pub=?, mldsa_pub=?,"
+                " name=?, address=?, addresses=?, intro_ct=? WHERE sign_pub=?",
+                (box_pub, mlkem_pub, mldsa_pub, name, primary,
+                 json.dumps(addrs), intro_ct, sign_pub))
+            self.conn.commit()
+            return existing["id"]
+        rid = uuid.uuid4().hex
+        self.conn.execute(
+            "INSERT INTO requests(id, sign_pub, box_pub, mlkem_pub,"
+            " mldsa_pub, name, address, addresses, intro_ct, created_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (rid, sign_pub, box_pub, mlkem_pub, mldsa_pub, name, primary,
+             json.dumps(addrs), intro_ct, time.time()))
+        self.conn.commit()
+        return rid
+
+    def list_requests(self):
+        out = []
+        for row in self.conn.execute(
+                "SELECT * FROM requests ORDER BY created_at"):
+            req = self._with_addresses(dict(row))
+            req["fingerprint"] = fingerprint_of(
+                req["sign_pub"], req["box_pub"], req.get("mlkem_pub", ""),
+                req.get("mldsa_pub", ""))
+            req["display"] = req["name"] or req["fingerprint"]
+            out.append(req)
+        return out
+
+    def get_request(self, rid: str):
+        row = self.conn.execute(
+            "SELECT * FROM requests WHERE id=?", (rid,)).fetchone()
+        if not row:  # allow lookup by sign_pub / fingerprint prefix too
+            for req in self.list_requests():
+                if req["sign_pub"] == rid or req["fingerprint"].startswith(rid):
+                    return req
+            return None
+        return self._with_addresses(dict(row))
+
+    def delete_request(self, rid: str) -> bool:
+        req = self.get_request(rid)
+        if not req:
+            return False
+        cur = self.conn.execute(
+            "DELETE FROM requests WHERE id=?", (req["id"],))
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # blocking — severs the relationship; local-only; never notified.
+    # Unblocking removes the blocklist row ONLY: it does not restore the
+    # contact. A fresh invite/accept is required to message again.
+    # ------------------------------------------------------------------
+    def block(self, sign_pub: str, name: str = "", label: str = ""):
+        contact = self.get_contact(sign_pub)
+        if contact:
+            name = name or contact["name"]
+            label = label or contact["label"]
+        self.conn.execute("DELETE FROM contacts WHERE sign_pub=?", (sign_pub,))
+        self.conn.execute("DELETE FROM requests WHERE sign_pub=?", (sign_pub,))
+        self.conn.execute(
+            "INSERT OR REPLACE INTO blocklist(sign_pub, name, label, blocked_at)"
+            " VALUES (?,?,?,?)", (sign_pub, name, label, time.time()))
+        self.conn.commit()
+
+    def unblock(self, sign_pub: str) -> bool:
+        cur = self.conn.execute(
+            "DELETE FROM blocklist WHERE sign_pub=?", (sign_pub,))
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def is_blocked(self, sign_pub: str) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM blocklist WHERE sign_pub=?", (sign_pub,)).fetchone()
+        return row is not None
+
+    def list_blocked(self):
+        out = []
+        for row in self.conn.execute(
+                "SELECT * FROM blocklist ORDER BY blocked_at"):
+            entry = dict(row)
+            entry["fingerprint"] = None  # box_pub unknown for pure blocks
+            entry["display"] = entry["label"] or entry["name"] or entry["sign_pub"][:12]
+            entry["status"] = "blocked"
+            out.append(entry)
+        return out
+
+    # ------------------------------------------------------------------
+    # messages (ciphertext only)
+    # ------------------------------------------------------------------
+    def add_pending_accept(self, sign_pub: str, address: str):
+        self.conn.execute(
+            "INSERT OR REPLACE INTO pending_accepts(sign_pub, address,"
+            " created_at) VALUES (?,?,?)", (sign_pub, address, time.time()))
+        self.conn.commit()
+
+    def list_pending_accepts(self):
+        return [dict(r) for r in self.conn.execute(
+            "SELECT * FROM pending_accepts ORDER BY created_at")]
+
+    def clear_pending_accept(self, sign_pub: str):
+        self.conn.execute(
+            "DELETE FROM pending_accepts WHERE sign_pub=?", (sign_pub,))
+        self.conn.commit()
+
+    def add_message(self, *, msg_id, peer, direction, ts, status,
+                    wire_ct=None, local_ct=None, receipt_sig=None,
+                    peer_box=None) -> bool:
+        try:
+            self.conn.execute(
+                "INSERT INTO messages(id, peer, peer_box, direction, wire_ct,"
+                " local_ct, ts, status, receipt_sig)"
+                " VALUES (?,?,?,?,?,?,?,?,?)",
+                (msg_id, peer, peer_box, direction, wire_ct, local_ct, ts,
+                 status, receipt_sig))
+            self.conn.commit()
+            return True
+        except sqlite3.IntegrityError:
+            return False  # duplicate id — already have it (replay guard)
+
+    def get_message(self, msg_id: str):
+        row = self.conn.execute(
+            "SELECT * FROM messages WHERE id=?", (msg_id,)).fetchone()
+        return dict(row) if row else None
+
+    def list_messages(self, peer: str | None = None, limit: int = 200):
+        """The NEWEST `limit` messages, in chronological order (a plain
+        ascending LIMIT would silently drop the recent end of a long
+        conversation — Codex review catch)."""
+        if peer:
+            rows = self.conn.execute(
+                "SELECT * FROM messages WHERE peer=? ORDER BY ts DESC"
+                " LIMIT ?", (peer, limit))
+        else:
+            rows = self.conn.execute(
+                "SELECT * FROM messages ORDER BY ts DESC LIMIT ?",
+                (limit,))
+        return [dict(r) for r in reversed(list(rows))]
+
+    def inbox(self, limit: int = 50):
+        rows = self.conn.execute(
+            "SELECT * FROM messages WHERE direction='in' AND status='unread'"
+            " ORDER BY ts LIMIT ?", (limit,))
+        return [dict(r) for r in rows]
+
+    def mark_read(self, msg_id: str):
+        self.conn.execute(
+            "UPDATE messages SET status='read' WHERE id=? AND direction='in'",
+            (msg_id,))
+        self.conn.commit()
+
+    def queued_outbox(self):
+        rows = self.conn.execute(
+            "SELECT * FROM messages WHERE direction='out' AND status='queued'"
+            " ORDER BY ts")
+        return [dict(r) for r in rows]
+
+    def set_out_status(self, msg_id: str, status: str, receipt_sig=None):
+        self.conn.execute(
+            "UPDATE messages SET status=?, receipt_sig=COALESCE(?, receipt_sig)"
+            " WHERE id=?", (status, receipt_sig, msg_id))
+        self.conn.commit()

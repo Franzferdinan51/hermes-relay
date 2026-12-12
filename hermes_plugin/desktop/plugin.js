@@ -1,0 +1,409 @@
+/**
+ * hermes-relay — desktop page for the Hermes app.
+ *
+ * Install: copy this file to
+ *   <hermes home>/desktop-plugins/hermes-relay/plugin.js
+ * then run "Reload desktop plugins" from ⌘K in the desktop app.
+ * (Folder name must equal the plugin id: hermes-relay.)
+ *
+ * Contributes a full page at /hermes-relay plus a sidebar nav row.
+ * Data comes from the plugin's own Python backend
+ * (hermes_plugin/dashboard/plugin_api.py, mounted at
+ * /api/plugins/hermes-relay) via ctx.rest — which in turn drives the
+ * local hermes-relay account on this machine. Nothing here talks to
+ * any server of ours; there isn't one.
+ *
+ * Plain ESM, loaded uncompiled — UI is jsx() calls, not JSX syntax.
+ * Only @hermes/plugin-sdk and react imports resolve.
+ */
+
+import { cn, host, ROUTES_AREA, SIDEBAR_NAV_AREA } from '@hermes/plugin-sdk'
+import { useCallback, useEffect, useState } from 'react'
+import { jsx, jsxs } from 'react/jsx-runtime'
+
+const ID = 'hermes-relay'
+
+/** Set in register(); components read it imperatively. */
+let CTX = null
+
+function rest(path, opts) {
+  if (!CTX) return Promise.reject(new Error('relay plugin not loaded'))
+  return CTX.rest(path, opts)
+}
+
+function post(path, body) {
+  return rest(path, { method: 'POST', body })
+}
+
+function errText(error) {
+  const raw = String((error && error.message) || error || 'Something went wrong')
+  const match = raw.match(/"detail"\s*:\s*"([^"]+)"/)
+  return (match ? match[1] : raw).replace(/^Error:\s*/, '').slice(0, 300)
+}
+
+const inputCls =
+  'w-full rounded-md border border-(--ui-stroke-secondary) bg-transparent px-2 py-1.5 text-sm text-foreground'
+const btnCls =
+  'inline-flex items-center gap-1 rounded-md border border-(--ui-stroke-secondary) px-2.5 py-1 text-xs hover:bg-(--chrome-action-hover)'
+const sectionTitleCls = 'text-xs font-semibold uppercase tracking-wide text-(--ui-text-tertiary)'
+
+function RelayPage() {
+  const [tab, setTab] = useState('inbox')
+  const [state, setState] = useState(null)
+  const [error, setError] = useState('')
+  const [sendTo, setSendTo] = useState('')
+  const [sendBody, setSendBody] = useState('')
+  const [sendStatus, setSendStatus] = useState('')
+  const [inviteText, setInviteText] = useState('')
+  const [introText, setIntroText] = useState('')
+  const [name, setName] = useState('')
+  const [addresses, setAddresses] = useState('')
+  const [bind, setBind] = useState('')
+  const [port, setPort] = useState('')
+  const [flush, setFlush] = useState('')
+
+  const load = useCallback(async () => {
+    try {
+      const data = await rest('/state')
+      setState(data)
+      setError('')
+      setName(data.settings.name || '')
+      setAddresses((data.settings.addresses || []).join('\n'))
+      setBind(data.settings.bind || '')
+      setPort(String(data.settings.port || ''))
+      setFlush(String(data.settings.flush_interval_secs || ''))
+    } catch (e) {
+      setError(errText(e))
+    }
+  }, [])
+
+  useEffect(() => {
+    load()
+    const t = setInterval(load, 10000)
+    return () => clearInterval(t)
+  }, [load])
+
+  const act = async fn => {
+    try {
+      await fn()
+      await load()
+    } catch (e) {
+      setError(errText(e))
+    }
+  }
+
+  if (!state) {
+    return jsx('div', {
+      className: 'flex h-full flex-col gap-2 p-4 text-sm',
+      children: error
+        ? jsxs('div', { children: ['hermes-relay backend unavailable: ', error] })
+        : jsx('div', { className: 'text-(--ui-text-tertiary)', children: 'Loading relay…' })
+    })
+  }
+
+  const account = state.account
+
+  const tabs = [
+    ['inbox', `Inbox${account.unread ? ` (${account.unread})` : ''}`],
+    ['contacts', 'Contacts'],
+    ['requests', `Requests${state.requests.length ? ` (${state.requests.length})` : ''}`],
+    ['settings', 'Settings']
+  ]
+
+  return jsxs('div', {
+    className: 'flex h-full flex-col gap-3 overflow-y-auto p-4 text-sm',
+    children: [
+      jsxs('div', {
+        className: 'flex items-baseline gap-2',
+        children: [
+          jsx('div', { className: 'text-base font-semibold', children: 'Hermes Relay' }),
+          jsx('div', {
+            className: 'text-(--ui-text-tertiary)',
+            children: `${account.name} · ${account.fingerprint}`
+          })
+        ]
+      }),
+      error
+        ? jsx('div', { className: 'text-(--ui-text-secondary)', children: error })
+        : null,
+      jsx('div', {
+        className: 'flex gap-1',
+        children: tabs.map(([key, label]) =>
+          jsx('button', {
+            type: 'button',
+            className: cn(btnCls, tab === key && 'bg-(--chrome-action-hover)'),
+            onClick: () => setTab(key),
+            children: label
+          }, key)
+        )
+      }),
+
+      tab === 'inbox' &&
+        jsxs('div', {
+          className: 'flex flex-col gap-2',
+          children: [
+            state.inbox.length
+              ? state.inbox.map(m =>
+                  jsxs('div', {
+                    className: 'rounded-md border border-(--ui-stroke-secondary) p-2',
+                    children: [
+                      jsxs('div', {
+                        className: 'flex justify-between',
+                        children: [
+                          jsx('span', { className: 'font-medium', children: m.peer_name }),
+                          jsx('span', {
+                            className: 'text-(--ui-text-tertiary)',
+                            children: new Date(m.ts * 1000).toLocaleString()
+                          })
+                        ]
+                      }),
+                      jsx('div', { children: m.body })
+                    ]
+                  }, m.id)
+                )
+              : jsx('div', { className: 'text-(--ui-text-tertiary)', children: 'Inbox empty. When a contact’s agent sends you something, it lands here.' }),
+            jsx('div', { className: sectionTitleCls, children: 'Send a message' }),
+            jsx('input', {
+              className: inputCls, placeholder: 'contact name / label / fingerprint',
+              value: sendTo, onChange: e => setSendTo(e.target.value)
+            }),
+            jsx('textarea', {
+              className: inputCls, rows: 3, placeholder: 'message (end-to-end encrypted)',
+              value: sendBody, onChange: e => setSendBody(e.target.value)
+            }),
+            jsxs('div', {
+              className: 'flex items-center gap-2',
+              children: [
+                jsx('button', {
+                  type: 'button', className: btnCls,
+                  onClick: () =>
+                    act(async () => {
+                      const r = await post('/send', { contact: sendTo, message: sendBody })
+                      setSendStatus(r.status)
+                      setSendBody('')
+                    }),
+                  children: 'Send'
+                }),
+                jsx('span', { className: 'text-(--ui-text-tertiary)', children: sendStatus })
+              ]
+            })
+          ]
+        }),
+
+      tab === 'contacts' &&
+        jsxs('div', {
+          className: 'flex flex-col gap-2',
+          children: [
+            state.contacts.length
+              ? state.contacts.map(c =>
+                  jsxs('div', {
+                    className: 'rounded-md border border-(--ui-stroke-secondary) p-2',
+                    children: [
+                      jsxs('div', {
+                        className: 'flex items-baseline justify-between',
+                        children: [
+                          jsx('span', { className: 'font-medium', children: c.display }),
+                          jsx('span', {
+                            className: 'text-(--ui-text-tertiary)',
+                            children: `${c.status} · ${c.fingerprint}`
+                          })
+                        ]
+                      }),
+                      jsx('div', {
+                        className: 'text-(--ui-text-tertiary)',
+                        children: `addresses: ${c.addresses.join(', ')}${c.pinned ? ' (pinned strict)' : ''}`
+                      }),
+                      jsxs('div', {
+                        className: 'mt-1 flex gap-1',
+                        children: [
+                          jsx('button', {
+                            type: 'button', className: btnCls,
+                            onClick: () => { setSendTo(c.display); setTab('inbox') },
+                            children: 'Message'
+                          }),
+                          jsx('button', {
+                            type: 'button', className: btnCls,
+                            onClick: () => act(() => post('/block', { target: c.sign_pub })),
+                            children: 'Block'
+                          }),
+                          jsx('button', {
+                            type: 'button', className: btnCls,
+                            onClick: () => act(() => post('/remove', { contact: c.sign_pub })),
+                            children: 'Remove'
+                          })
+                        ]
+                      })
+                    ]
+                  }, c.sign_pub)
+                )
+              : jsx('div', { className: 'text-(--ui-text-tertiary)', children: 'No contacts yet. Paste someone’s invite below.' }),
+            jsx('div', { className: sectionTitleCls, children: 'Add a contact' }),
+            jsx('textarea', {
+              className: inputCls, rows: 3, placeholder: 'their invite token (hr1_…)',
+              value: inviteText, onChange: e => setInviteText(e.target.value)
+            }),
+            jsx('input', {
+              className: inputCls, placeholder: 'intro message (optional)',
+              value: introText, onChange: e => setIntroText(e.target.value)
+            }),
+            jsx('button', {
+              type: 'button', className: btnCls,
+              onClick: () =>
+                act(async () => {
+                  await post('/add', { invite: inviteText, intro: introText || null })
+                  setInviteText('')
+                  setIntroText('')
+                }),
+              children: 'Send contact request'
+            }),
+            jsx('div', { className: sectionTitleCls, children: 'Blocked' }),
+            state.blocked.length
+              ? state.blocked.map(b =>
+                  jsxs('div', {
+                    className: 'flex items-center justify-between',
+                    children: [
+                      jsx('span', { children: b.display }),
+                      jsx('button', {
+                        type: 'button', className: btnCls,
+                        onClick: () => act(() => post('/unblock', { target: b.sign_pub })),
+                        children: 'Unblock'
+                      })
+                    ]
+                  }, b.sign_pub)
+                )
+              : jsx('div', { className: 'text-(--ui-text-tertiary)', children: 'nobody blocked' })
+          ]
+        }),
+
+      tab === 'requests' &&
+        jsxs('div', {
+          className: 'flex flex-col gap-2',
+          children: state.requests.length
+            ? state.requests.map(r =>
+                jsxs('div', {
+                  className: 'rounded-md border border-(--ui-stroke-secondary) p-2',
+                  children: [
+                    jsxs('div', {
+                      className: 'flex items-baseline justify-between',
+                      children: [
+                        jsx('span', { className: 'font-medium', children: r.display }),
+                        jsx('span', { className: 'text-(--ui-text-tertiary)', children: r.fingerprint })
+                      ]
+                    }),
+                    r.intro ? jsx('div', { children: `intro: ${r.intro}` }) : null,
+                    jsxs('div', {
+                      className: 'mt-1 flex gap-1',
+                      children: [
+                        jsx('button', {
+                          type: 'button', className: btnCls,
+                          onClick: () => act(() => post('/accept', { id: r.id })),
+                          children: 'Accept'
+                        }),
+                        jsx('button', {
+                          type: 'button', className: btnCls,
+                          onClick: () => act(() => post('/decline', { id: r.id })),
+                          children: 'Decline'
+                        }),
+                        jsx('button', {
+                          type: 'button', className: btnCls,
+                          onClick: () => act(() => post('/block', { target: r.sign_pub })),
+                          children: 'Block'
+                        })
+                      ]
+                    })
+                  ]
+                }, r.id)
+              )
+            : [jsx('div', { className: 'text-(--ui-text-tertiary)', children: 'No pending requests. Share your invite (Settings tab) so people can request you.' }, 'empty')]
+        }),
+
+      tab === 'settings' &&
+        jsxs('div', {
+          className: 'flex flex-col gap-2',
+          children: [
+            jsx('label', { children: 'Display name' }),
+            jsx('input', { className: inputCls, value: name, onChange: e => setName(e.target.value) }),
+            jsx('label', { children: 'Advertised addresses — one per line, in try-order. Only these go into your invite.' }),
+            jsx('textarea', {
+              className: inputCls, rows: 3, value: addresses,
+              onChange: e => setAddresses(e.target.value)
+            }),
+            jsx('label', { children: 'Daemon bind' }),
+            jsx('input', { className: inputCls, value: bind, onChange: e => setBind(e.target.value) }),
+            jsx('label', { children: 'Daemon port' }),
+            jsx('input', { className: inputCls, value: port, onChange: e => setPort(e.target.value) }),
+            jsx('label', { children: 'Store-and-forward retry interval (seconds)' }),
+            jsx('input', { className: inputCls, value: flush, onChange: e => setFlush(e.target.value) }),
+            jsx('button', {
+              type: 'button', className: btnCls,
+              onClick: () =>
+                act(() =>
+                  post('/settings', {
+                    name,
+                    addresses: addresses.split('\n').map(s => s.trim()).filter(Boolean),
+                    bind,
+                    port: parseInt(port, 10) || undefined,
+                    flush_interval_secs: parseInt(flush, 10) || undefined
+                  })
+                ),
+              children: 'Save settings'
+            }),
+            jsx('div', { className: 'text-(--ui-text-tertiary)', children: 'Bind/port changes need a daemon restart (hermes-relay daemon stop && hermes-relay daemon start).' }),
+            jsx('div', { className: sectionTitleCls, children: 'My invite' }),
+            jsx('pre', {
+              className: 'whitespace-pre-wrap break-all text-(--ui-text-secondary)',
+              children: state.invite
+            }),
+            jsx('div', { className: sectionTitleCls, children: 'Export' }),
+            jsx('button', {
+              type: 'button', className: btnCls,
+              onClick: () =>
+                act(async () => {
+                  const data = await rest('/export?format=json')
+                  host.notify({ kind: 'info', message: 'Relay export is in your clipboard-free zone: use the CLI `hermes-relay export` to save it to a file.' })
+                  console.log(data.export)
+                }),
+              children: 'Export chats (JSON)'
+            }),
+            jsx('div', { className: sectionTitleCls, children: 'Danger zone' }),
+            jsx('button', {
+              type: 'button', className: btnCls,
+              onClick: () => {
+                if (window.confirm('Delete the whole hermes-relay account? Keys, contacts and messages are wiped.')) {
+                  act(() => post('/delete', { confirm: true }))
+                }
+              },
+              children: 'Delete account…'
+            })
+          ]
+        })
+    ]
+  })
+}
+
+export default {
+  id: ID,
+  name: 'Hermes Relay',
+  register(ctx) {
+    CTX = ctx
+    try {
+      ctx.register({
+        id: 'page',
+        area: ROUTES_AREA,
+        data: { path: '/hermes-relay' },
+        render: () => jsx(RelayPage, {})
+      })
+    } catch (e) {
+      console.error('hermes-relay: page registration failed', e)
+    }
+    try {
+      ctx.register({
+        id: 'nav',
+        area: SIDEBAR_NAV_AREA,
+        data: { path: '/hermes-relay', label: 'Relay', codicon: 'mail' }
+      })
+    } catch (e) {
+      console.error('hermes-relay: nav registration failed', e)
+    }
+  }
+}

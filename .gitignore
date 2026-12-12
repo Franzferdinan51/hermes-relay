@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+dist/
+build/
+*.egg-info/
+
+# never commit account data
+identity.json
+relay.db
+relay.db-wal
+relay.db-shm
+daemon.pid
+daemon.log
+.hermes-relay/
