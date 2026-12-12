@@ -72,6 +72,30 @@ def test_block_severs_everything_and_unblock_does_not_restore(tmp_path):
     assert store.list_contacts() == []          # NOT restored by unblock
 
 
+def test_get_contact_is_enriched_like_list_contacts(tmp_path):
+    # Regression (docs-run 2026-12-12): get_contact returned a bare row
+    # with no display/fingerprint, so the CLI crashed with KeyError
+    # after a successful requests accept / contacts rename / prefer.
+    store = _store(tmp_path)
+    sign_pub, box_pub = _card()
+    store.upsert_contact(sign_pub=sign_pub, box_pub=box_pub, name="Bob")
+    contact = store.get_contact(sign_pub)
+    assert contact["display"] == "Bob"
+    assert contact["fingerprint"] == store.list_contacts()[0]["fingerprint"]
+    updated = store.set_preferred_address(sign_pub, "192.168.1.5:8799")
+    assert updated["display"] == "Bob" and updated["fingerprint"]
+
+
+def test_get_request_accepts_the_short_id_list_shows(tmp_path):
+    # `requests list` prints only id[:8]; that prefix must resolve.
+    store = _store(tmp_path)
+    sign_pub, box_pub = _card()
+    rid = store.add_request(sign_pub=sign_pub, box_pub=box_pub, name="Bob")
+    assert store.get_request(rid)["id"] == rid
+    assert store.get_request(rid[:8])["id"] == rid
+    assert store.get_request("deadbeef") is None
+
+
 def test_messages_stored_as_ciphertext_only(tmp_path):
     store = _store(tmp_path)
     store.add_message(msg_id="m1", peer="peerpub", direction="in",

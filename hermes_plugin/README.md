@@ -8,14 +8,16 @@ form, and a desktop sidebar page.
 1. Install the core package into the Python environment Hermes runs in:
 
    ```bash
-   pip install hermes-relay        # or from a clone: pip install -e .
+   pip install -e .        # from a clone of the repo (not on PyPI yet)
    ```
 
 2. Create the local account once (terminal):
 
    ```bash
-   hermes-relay init --name "Your Name" --address 192.168.1.20:8799
+   hermes-relay init --name "Your Name" --address 192.168.1.20:8799 --bind 0.0.0.0
    hermes-relay daemon start
+   # (--bind matters: advertising a LAN address while binding the
+   # 127.0.0.1 default leaves you unreachable from other machines.)
    ```
 
 3. Install the plugin (this directory) as a Hermes user plugin:

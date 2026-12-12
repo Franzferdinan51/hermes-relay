@@ -49,31 +49,70 @@ enough to implement a compatible client from scratch.
 
 ## Quickstart
 
+**Not on PyPI yet** — install from source (a fresh clone is the whole
+install; there is nothing else to set up):
+
 ```bash
-pip install hermes-relay          # or: pip install -e . from a clone
+git clone https://github.com/Franzferdinan51/hermes-relay.git
+cd hermes-relay
+pip install -e .        # puts `hermes-relay` + `hermes-relay-mcp` on PATH
+```
 
-# 1. Create your account (keys are generated locally, never leave)
-hermes-relay init --name "Your Name" --address 192.168.1.20:8799
+Then, on **each** person's machine:
 
-# 2. Run your daemon (background) — it also publishes your signed
-#    endpoint record so people can find you by Relay ID
+```bash
+# 1. Create your account (keys are generated locally, never leave).
+#    --address is the address you ADVERTISE; --bind is where the daemon
+#    LISTENS. Advertising a LAN address while binding only 127.0.0.1
+#    (the default) means nobody else can reach you — for a LAN address
+#    also pass --bind 0.0.0.0 (or that interface's address).
+hermes-relay init --name "Your Name" --address 192.168.1.20:8799 --bind 0.0.0.0
+
+# 2. Run your daemon (background). Both sides' daemons must be running
+#    for requests and messages to land immediately; anything sent to
+#    an offline peer is queued and retried (store-and-forward).
 hermes-relay daemon start
+```
 
-# 3. Share your Relay ID with a friend (any channel you like).
-#    `hermes-relay account` shows it:  hr_XXXX-XXXX-...  (82 chars)
-#    Nobody hands out an IP address — the ID is all they need.
+**First message — the invite flow (always works, ~2 minutes).** The
+Relay-ID flow in the next section needs DHT discovery, which can take
+minutes to publish/propagate; the invite is the reliable first run:
 
-# 4. They add you / you add them, by ID:
-hermes-relay contacts add --id hr_...their-relay-id... --intro "hi, it's me"
-#    (an invite token — `hermes-relay invite` — still works as a fallback)
+```bash
+# 3. ONE side prints an invite and sends the (long) token to the other
+#    person over any channel they already trust:
+hermes-relay invite        # prints an hr1_... token — copy it whole
 
-# 5. They accept (their side):  hermes-relay requests accept <id>
-#    Then message away:
+# 4. The OTHER side adds it (their daemon running):
+hermes-relay contacts add 'hr1_...whole token...' --intro "hi, it's me"
+
+# 5. The first side sees the request and accepts it. `requests list`
+#    shows an 8-character id — accept takes exactly that short id:
+hermes-relay requests list
+hermes-relay requests accept <the 8-char id shown>
+
+# 6. Message away (either side — use the name shown in contacts list):
 hermes-relay send "John Doe" "that AI news was cool"
 hermes-relay inbox
 ```
 
-Data lives in `~/.hermes-relay` (override with `HERMES_RELAY_HOME`).
+**Or add by Relay ID** (no IP changes hands; see the discovery section
+for the honest limits): share your ID (`hermes-relay account` shows it:
+`hr_XXXX-XXXX-...`, 82 chars), then the other side runs
+`hermes-relay contacts add --id hr_...their-id... --intro "hi"`.
+If the DHT record hasn't propagated yet this **queues** and the daemon
+retries — it is not instant, and on a LAN/localhost test it may never
+resolve; use the invite flow there.
+
+**Try the whole thing on one machine** (two accounts, two terminals):
+give each its own home and port — terminal A:
+`export HERMES_RELAY_HOME=/tmp/alice`, terminal B:
+`export HERMES_RELAY_HOME=/tmp/bob`; init with
+`--address 127.0.0.1:8799 --port 8799` (A) / `127.0.0.1:8800` + `8800`
+(B), start both daemons, then run steps 3–6 above across the terminals.
+
+Data lives in `~/.hermes-relay` (override with `HERMES_RELAY_HOME`,
+or pass `--home DIR` before the subcommand on any call).
 
 ## Relay ID + discovery — never hand out your IP
 
@@ -167,15 +206,21 @@ init · invite · account · config           account & settings
 daemon start|stop|status                   the peer listener + outbox
 contacts list|add|rename|remove|resend     contact management
 contacts addresses|prefer                  per-contact address selection
-contacts block|unblock · blocked           blocking (see Security)
+contacts block|unblock                     blocking (see Security);
+                                           blocked entries show in `contacts list`
 requests list|accept|decline|block         pending contact requests
+                                           (accept/decline/block take the
+                                           8-char id shown by `requests list`)
 send · inbox · history                     messaging
 export [--format json|text]                export chats + account info
 backup --out FILE · restore --in FILE      passphrase-encrypted key backup
 delete-account                             wipe keys + data (asks first)
 ```
 
-Every command takes `--json` for machine-readable output.
+Every command takes `--json` for machine-readable output (put global
+flags first: `hermes-relay --home DIR --json contacts list`).
+Rename example: `hermes-relay contacts rename "John Doe" "Johnny"` —
+afterwards you send to the new label (`send "Johnny" "…"`).
 
 ### MCP server — `hermes-relay-mcp` (stdio)
 
@@ -194,11 +239,18 @@ Example MCP client config:
 { "mcpServers": { "hermes-relay": { "command": "hermes-relay-mcp" } } }
 ```
 
+The MCP server uses the same data home as the CLI
+(`~/.hermes-relay`, or `$HERMES_RELAY_HOME` — set it in the client
+config's `env` to use a different account). An account must already
+exist (`hermes-relay init` first): the server does not create one,
+and it does not start the daemon — run `hermes-relay daemon start`
+separately, or sends simply queue until the daemon/peer is reachable.
+
 ### Hermes plugin — chat tools, a settings form, and a sidebar page
 
 Copy `hermes_plugin/` into your Hermes plugins directory as
 `hermes-relay`, and the `hermes_relay` package into Hermes' Python
-environment (`pip install hermes-relay` there), then enable it
+environment (`pip install -e .` from a clone there — not on PyPI yet), then enable it
 (`hermes plugins enable hermes-relay`). You get:
 
 - **Tools in chat** (`relay_send_message`, `relay_inbox`, …) — say

@@ -68,6 +68,31 @@ def test_full_flow(peers):
     assert "saw it" in export_json
 
 
+def test_cli_accept_rename_prefer_do_not_crash(peers, capsys):
+    """Regression (docs-run 2026-12-12): the CLI printed
+    contact['display'] from store.get_contact(), which returned a bare
+    row — requests accept / contacts rename / contacts prefer all
+    succeeded in the DB, then crashed with KeyError: 'display'.
+    Also: `requests list` shows an 8-char id prefix, and accept must
+    take exactly that prefix."""
+    from hermes_relay.cli import main
+
+    alice, bob = peers
+    bob.client.add_contact(alice.invite(), intro="hi")
+    capsys.readouterr()
+    short_id = alice.client.list_requests()[0]["id"][:8]
+    assert main(["--home", str(alice.home), "requests", "accept",
+                 short_id]) == 0
+    assert "accepted: Bob" in capsys.readouterr().out
+    assert main(["--home", str(alice.home), "contacts", "rename",
+                 "Bob", "Bobby"]) == 0
+    assert "renamed: Bobby" in capsys.readouterr().out
+    addr = f"127.0.0.1:{bob.port}"
+    assert main(["--home", str(alice.home), "contacts", "prefer",
+                 "Bobby", addr]) == 0
+    assert "is now first" in capsys.readouterr().out
+
+
 def test_store_and_forward(peers):
     alice, bob = peers
     befriend(alice, bob)

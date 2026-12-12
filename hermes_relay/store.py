@@ -157,7 +157,17 @@ class Store:
     def get_contact(self, sign_pub: str):
         row = self.conn.execute(
             "SELECT * FROM contacts WHERE sign_pub=?", (sign_pub,)).fetchone()
-        return self._with_addresses(dict(row)) if row else None
+        if not row:
+            return None
+        contact = self._with_addresses(dict(row))
+        # Same enrichment as list_contacts: callers (CLI accept/rename/
+        # prefer, MCP) print/return display + fingerprint directly.
+        contact["fingerprint"] = fingerprint_of(
+            contact["sign_pub"], contact["box_pub"],
+            contact.get("mlkem_pub", ""), contact.get("mldsa_pub", ""))
+        contact["display"] = contact.get("label") or contact.get("name") \
+            or contact["fingerprint"]
+        return contact
 
     def list_contacts(self, status: str | None = None, search: str | None = None):
         rows = self.conn.execute("SELECT * FROM contacts ORDER BY name, label")
@@ -279,12 +289,19 @@ class Store:
     def get_request(self, rid: str):
         row = self.conn.execute(
             "SELECT * FROM requests WHERE id=?", (rid,)).fetchone()
-        if not row:  # allow lookup by sign_pub / fingerprint prefix too
-            for req in self.list_requests():
-                if req["sign_pub"] == rid or req["fingerprint"].startswith(rid):
-                    return req
-            return None
-        return self._with_addresses(dict(row))
+        if row:
+            return self._with_addresses(dict(row))
+        # Allow lookup by sign_pub, fingerprint prefix, or an
+        # unambiguous request-id prefix — `requests list` shows only
+        # the first 8 chars of the id, so the short form a user can
+        # actually see must be accepted (docs-run 2026-12-12).
+        matches = []
+        for req in self.list_requests():
+            if req["sign_pub"] == rid or req["fingerprint"].startswith(rid):
+                return req
+            if len(rid) >= 4 and req["id"].startswith(rid):
+                matches.append(req)
+        return matches[0] if len(matches) == 1 else None
 
     def delete_request(self, rid: str) -> bool:
         req = self.get_request(rid)
