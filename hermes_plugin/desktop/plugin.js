@@ -167,6 +167,23 @@ const idLineCls = 'font-mono text-[11px] text-(--ui-text-tertiary)'
 // what at a glance).
 const threadPanelCls =
   'flex flex-col gap-2.5 rounded-2xl bg-white/[0.02] p-3.5'
+// The send box, modelled on the Hermes composer's bar: a definite
+// dark fill with a soft edge and the gradient underline — visible
+// as a surface, not a hairline outline.
+const composerWrapCls =
+  'overflow-hidden rounded-[26px] border border-white/10 bg-white/[0.05] shadow-lg transition focus-within:border-white/25'
+const composerInputCls =
+  'w-full resize-none bg-transparent px-4 py-3 text-sm text-foreground placeholder:text-(--ui-text-tertiary) focus:outline-none'
+const composerStripCls =
+  'h-[2px] bg-gradient-to-r from-blue-600 via-fuchsia-500 to-amber-400 opacity-80'
+const composerBox = textarea =>
+  jsxs('div', {
+    className: composerWrapCls,
+    children: [
+      textarea,
+      jsx('div', { className: composerStripCls })
+    ]
+  })
 const bubbleInCls =
   'max-w-[85%] self-start rounded-2xl rounded-bl-md bg-white/[0.07] px-3.5 py-2.5 shadow-sm'
 const bubbleOutCls =
@@ -453,15 +470,15 @@ function RelayPage() {
                   )
                 })
               : jsx('div', { className: 'text-(--ui-text-tertiary)', children: 'No messages yet.' }),
-            jsx('textarea', {
-              className: fieldCls, rows: 3, placeholder: 'reply (end-to-end encrypted)',
+            composerBox(jsx('textarea', {
+              className: composerInputCls, rows: 3, placeholder: 'reply (end-to-end encrypted)',
               value: replyBody, onChange: e => setReplyBody(e.target.value),
               onPaste: e => {
                 if (e.clipboardData && e.clipboardData.files.length) {
                   stageFiles(e.clipboardData.files, setReplyStaged)
                 }
               }
-            }),
+            })),
             stagedChips(replyStaged, setReplyStaged),
             jsxs('div', {
               className: 'flex gap-1',
@@ -553,15 +570,15 @@ function RelayPage() {
                   )
                 })
               : jsx('div', { className: 'text-(--ui-text-tertiary)', children: 'No messages yet.' }),
-            jsx('textarea', {
-              className: fieldCls, rows: 3, placeholder: 'message the group (end-to-end encrypted)',
+            composerBox(jsx('textarea', {
+              className: composerInputCls, rows: 3, placeholder: 'message the group (end-to-end encrypted)',
               value: groupReplyBody, onChange: e => setGroupReplyBody(e.target.value),
               onPaste: e => {
                 if (e.clipboardData && e.clipboardData.files.length) {
                   stageFiles(e.clipboardData.files, setGroupReplyStaged)
                 }
               }
-            }),
+            })),
             stagedChips(groupReplyStaged, setGroupReplyStaged),
             jsxs('div', {
               className: 'flex gap-1',
@@ -735,15 +752,15 @@ function RelayPage() {
                 }),
                 contactChips(extraTos, setExtraTos),
                 jsx('label', { className: fieldLabelCls, children: 'Message' }),
-                jsx('textarea', {
-                  className: fieldCls, rows: 4, placeholder: 'message (end-to-end encrypted) — paste or drop files to attach them',
+                composerBox(jsx('textarea', {
+                  className: composerInputCls, rows: 4, placeholder: 'message (end-to-end encrypted) — paste or drop files to attach them',
                   value: sendBody, onChange: e => setSendBody(e.target.value),
                   onPaste: e => {
                     if (e.clipboardData && e.clipboardData.files.length) {
                       stageFiles(e.clipboardData.files, setStaged)
                     }
                   }
-                }),
+                })),
                 stagedChips(staged, setStaged),
                 jsxs('div', {
                   className: 'flex items-center justify-between gap-2',
