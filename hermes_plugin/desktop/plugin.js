@@ -125,6 +125,24 @@ function RelayPage() {
 
   const account = state.account
 
+  // The inbox is a conversation list: one row per person, newest
+  // conversation first (state.inbox arrives newest-first, so the first
+  // message seen per peer is their latest). Clicking a row opens the
+  // thread with every message from that person.
+  const conversations = []
+  {
+    const byPeer = new Map()
+    for (const m of state.inbox) {
+      let conv = byPeer.get(m.peer)
+      if (!conv) {
+        conv = { peer: m.peer, peer_name: m.peer_name, latest: m, unread: 0 }
+        byPeer.set(m.peer, conv)
+        conversations.push(conv)
+      }
+      if (m.unread) conv.unread += 1
+    }
+  }
+
   const tabs = [
     ['inbox', `Inbox${account.unread ? ` (${account.unread})` : ''}`],
     ['contacts', 'Contacts'],
@@ -223,33 +241,42 @@ function RelayPage() {
         jsxs('div', {
           className: 'flex flex-col gap-2',
           children: [
-            state.inbox.length
-              ? state.inbox.map(m =>
+            conversations.length
+              ? conversations.map(conv =>
                   jsxs('div', {
                     className: 'cursor-pointer rounded-md border border-(--ui-stroke-secondary) p-2',
-                    onClick: () => openThread(m.peer),
+                    onClick: () => openThread(conv.peer),
                     children: [
                       jsxs('div', {
-                        className: 'flex justify-between',
+                        className: 'flex items-center justify-between',
                         children: [
-                          jsx('span', {
-                            className: m.unread ? 'font-bold' : 'font-medium',
-                            children: (m.unread ? '● ' : '') + m.peer_name
+                          jsxs('span', {
+                            className: conv.unread ? 'font-bold' : 'font-medium',
+                            children: [
+                              conv.unread ? '● ' : '',
+                              conv.peer_name,
+                              conv.unread
+                                ? jsx('span', {
+                                    className: 'ml-2 rounded-full bg-foreground px-1.5 py-px text-[11px] font-semibold text-background',
+                                    children: conv.unread
+                                  })
+                                : null
+                            ]
                           }),
                           jsx('span', {
                             className: 'text-(--ui-text-tertiary)',
-                            children: new Date(m.ts * 1000).toLocaleString()
+                            children: new Date(conv.latest.ts * 1000).toLocaleString()
                           })
                         ]
                       }),
                       jsx('div', {
                         className: 'truncate text-(--ui-text-secondary)',
-                        children: m.preview || '(undecryptable message)'
+                        children: conv.latest.preview || '(undecryptable message)'
                       })
                     ]
-                  }, m.id)
+                  }, conv.peer)
                 )
-              : jsx('div', { className: 'text-(--ui-text-tertiary)', children: 'Inbox empty. When a contact’s agent sends you something, it lands here. Click a message to open the thread.' }),
+              : jsx('div', { className: 'text-(--ui-text-tertiary)', children: 'No conversations yet. When a contact’s agent sends you something, it lands here. Click a conversation to open the full thread.' }),
             jsxs('div', {
               className: cardCls,
               children: [

@@ -113,7 +113,7 @@ def state() -> dict:
         "contacts": c.list_contacts(),
         "blocked": c.list_blocked(),
         "requests": c.list_requests(),
-        "inbox": c.inbox_view(limit=50),
+        "inbox": c.inbox_view(limit=200),
     })
 
 
