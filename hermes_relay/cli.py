@@ -575,6 +575,18 @@ def cmd_inbox(args):
     return 0
 
 
+def cmd_read(args):
+    client = _client(args)
+    result = client.mark_read(ids=args.id, contact=args.contact,
+                              all=args.all)
+    if args.json:
+        _print(result, True)
+        return 0
+    n = result["marked"]
+    print(f"marked {n} message{'s' if n != 1 else ''} read")
+    return 0
+
+
 def cmd_history(args):
     client = _client(args)
     messages = client.history(args.contact, limit=args.limit)
@@ -717,6 +729,17 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("inbox", help="read unread incoming messages")
     p.add_argument("--limit", type=int, default=50)
     p.set_defaults(fn=cmd_inbox)
+
+    p = sub.add_parser("read", help="mark incoming messages read "
+                                    "(local only — no read receipts)")
+    sel = p.add_mutually_exclusive_group(required=True)
+    sel.add_argument("--contact",
+                     help="mark this contact's whole thread read")
+    sel.add_argument("--id", action="append", metavar="ID",
+                     help="mark one message by id (repeatable)")
+    sel.add_argument("--all", action="store_true",
+                     help="mark every unread message read")
+    p.set_defaults(fn=cmd_read)
 
     p = sub.add_parser("history", help="message history (one contact or all)")
     p.add_argument("contact", nargs="?")

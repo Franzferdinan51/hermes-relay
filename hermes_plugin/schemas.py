@@ -132,6 +132,19 @@ INBOX = _schema(
     "agents. Present each as '<name> sent a message: <body>'.",
     {"limit": {"type": "integer"}})
 
+MARK_READ = _schema(
+    "relay_mark_read",
+    "Mark the user's incoming hermes-relay messages as read. Read "
+    "state is LOCAL ONLY — the sender is never told (hermes-relay "
+    "has no read receipts). Give exactly one selector: ids (specific "
+    "message ids), contact (that contact's whole thread), or "
+    "all=true (every unread message). Returns how many messages "
+    "were marked. Use after reading or handling messages so unread "
+    "badges clear and the arrival notifier stays silent about "
+    "messages already dealt with.",
+    {"ids": {"type": "array", "items": _STR}, "contact": _STR,
+     "all": {"type": "boolean"}})
+
 HISTORY = _schema(
     "relay_history",
     "Message history with one contact (or all contacts if omitted).",
@@ -196,6 +209,6 @@ ALL = [
     ACCOUNT_INFO, MY_INVITE, ADD_CONTACT, LIST_CONTACTS, CONTACT_INFO,
     SET_PREFERRED_ADDRESS, SET_INVITE_ADDRESSES, RENAME_CONTACT,
     REMOVE_CONTACT, BLOCK_CONTACT, UNBLOCK_CONTACT, CONTACT_REQUESTS,
-    ACCEPT_REQUEST, DECLINE_REQUEST, SEND_MESSAGE, INBOX, HISTORY,
-    EXPORT_CHAT, GET_SETTINGS, UPDATE_SETTINGS,
+    ACCEPT_REQUEST, DECLINE_REQUEST, SEND_MESSAGE, INBOX, MARK_READ,
+    HISTORY, EXPORT_CHAT, GET_SETTINGS, UPDATE_SETTINGS,
 ]

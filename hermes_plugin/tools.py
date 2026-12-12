@@ -129,6 +129,12 @@ def inbox(args, **kwargs):
         limit=int(args.get("limit", 50)))})
 
 
+def mark_read(args, **kwargs):
+    return _run(lambda c: c.mark_read(
+        ids=args.get("ids"), contact=args.get("contact"),
+        all=bool(args.get("all", False))))
+
+
 def history(args, **kwargs):
     return _run(lambda c: {"messages": c.history(
         args.get("contact"), limit=int(args.get("limit", 200)))})
@@ -176,6 +182,7 @@ HANDLERS = {
     "relay_decline_request": decline_request,
     "relay_send_message": send_message,
     "relay_inbox": inbox,
+    "relay_mark_read": mark_read,
     "relay_history": history,
     "relay_export_chat": export_chat,
     "relay_get_settings": get_settings,

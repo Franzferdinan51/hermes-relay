@@ -139,6 +139,18 @@ TOOLS = [
     _tool("inbox",
           "Read unread incoming messages (marks them read).",
           {"limit": {"type": "integer"}}),
+    _tool("relay_mark_read",
+          "Mark incoming messages as read WITHOUT telling the sender "
+          "— read state is local-only bookkeeping (hermes-relay has "
+          "no read receipts). Give exactly one selector: ids "
+          "(specific message ids), contact (that contact's whole "
+          "thread), or all=true (every unread message). Returns how "
+          "many messages were marked. Use after handling messages "
+          "read elsewhere, so unread counts and arrival "
+          "notifications stay accurate.",
+          {"ids": {"type": "array", "items": {"type": "string"}},
+           "contact": {"type": "string"},
+           "all": {"type": "boolean"}}),
     _tool("history",
           "Message history — with one contact, or all contacts if omitted.",
           {"contact": {"type": "string"},
@@ -260,6 +272,10 @@ class RelayMCPServer:
                           attachments=args.get("attachments"))
         if name == "inbox":
             return {"messages": c.inbox(limit=int(args.get("limit", 50)))}
+        if name == "relay_mark_read":
+            return c.mark_read(ids=args.get("ids"),
+                               contact=args.get("contact"),
+                               all=bool(args.get("all", False)))
         if name == "history":
             return {"messages": c.history(args.get("contact"),
                                           limit=int(args.get("limit", 200)))}

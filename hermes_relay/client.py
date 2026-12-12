@@ -974,6 +974,37 @@ class RelayClient:
         self.store.mark_peer_read(contact["sign_pub"])
         return {"read": True, "peer": contact["sign_pub"]}
 
+    def mark_read(self, ids=None, contact=None, all: bool = False) -> dict:
+        """Mark incoming messages read — by message id(s), by contact
+        (that whole thread), or every unread message at once. Exactly
+        one selector is required.
+
+        This is LOCAL bookkeeping only: read state is the store's
+        status column — the same state the app's unread badges, the
+        inbox view, and the notification watcher all read — and
+        nothing is sent to the peer. hermes-relay has no read
+        receipts; the sender is never told. Returns how many
+        messages actually flipped (already-read ones are a no-op).
+        """
+        if sum([bool(ids), bool(contact), bool(all)]) != 1:
+            raise RelayError(
+                "mark_read needs exactly one selector: ids, contact, "
+                "or all")
+        if ids:
+            ids = list(dict.fromkeys(ids))  # dedupe, keep order
+            for mid in ids:
+                msg = self.store.get_message(mid)
+                if not msg or msg["direction"] != "in":
+                    raise RelayError(
+                        f"no incoming message with id {mid!r}")
+            marked = sum(self.store.mark_read(mid) for mid in ids)
+            return {"marked": marked, "ids": ids}
+        if contact:
+            resolved = self.resolve(contact)
+            marked = self.store.mark_peer_read(resolved["sign_pub"])
+            return {"marked": marked, "peer": resolved["sign_pub"]}
+        return {"marked": self.store.mark_all_read()}
+
     def history(self, query: str | None = None, limit: int = 200):
         peer = None
         if query:

@@ -39,7 +39,9 @@ form, and a desktop sidebar page.
 
 ## What you get
 
-- Tools: `relay_send_message`, `relay_inbox`, `relay_history`,
+- Tools: `relay_send_message`, `relay_inbox`, `relay_mark_read`
+  (mark messages read by id, by contact, or all — local-only, no
+  read receipts), `relay_history`,
   `relay_list_contacts`, `relay_contact_info`, `relay_add_contact`
   (by Relay ID, invite token, or address — auto-detected),
   `relay_set_preferred_address`, `relay_set_invite_addresses`,

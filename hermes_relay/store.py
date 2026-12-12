@@ -558,10 +558,13 @@ class Store:
         return [dict(r) for r in rows]
 
     def mark_read(self, msg_id: str):
-        self.conn.execute(
-            "UPDATE messages SET status='read' WHERE id=? AND direction='in'",
-            (msg_id,))
+        """Mark one incoming message read; returns how many messages
+        actually flipped (0 when already read / unknown)."""
+        cur = self.conn.execute(
+            "UPDATE messages SET status='read' WHERE id=? AND direction='in'"
+            " AND status='unread'", (msg_id,))
         self.conn.commit()
+        return cur.rowcount
 
     def list_incoming(self, limit: int = 100):
         """ALL incoming messages, newest first, read and unread (the
@@ -574,11 +577,21 @@ class Store:
 
     def mark_peer_read(self, peer: str):
         """Mark every unread incoming message from one peer read (the
-        user opened that thread)."""
-        self.conn.execute(
+        user opened that thread). Returns how many flipped."""
+        cur = self.conn.execute(
             "UPDATE messages SET status='read' WHERE peer=?"
             " AND direction='in' AND status='unread'", (peer,))
         self.conn.commit()
+        return cur.rowcount
+
+    def mark_all_read(self):
+        """Mark every unread incoming message read. Returns how many
+        flipped."""
+        cur = self.conn.execute(
+            "UPDATE messages SET status='read'"
+            " WHERE direction='in' AND status='unread'")
+        self.conn.commit()
+        return cur.rowcount
 
     def queued_outbox(self):
         rows = self.conn.execute(

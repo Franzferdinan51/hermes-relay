@@ -315,6 +315,8 @@ requests list|accept|decline|block         pending contact requests
                                            (accept/decline/block take the
                                            8-char id shown by `requests list`)
 send · inbox · history                     messaging
+read --contact X | --id ID… | --all        mark messages read (local
+                                           only — no read receipts)
 export [--format json|text]                export chats + account info
 backup --out FILE · restore --in FILE      passphrase-encrypted key backup
 delete-account                             wipe keys + data (asks first)
@@ -333,7 +335,8 @@ Tools mirroring the CLI, so any MCP-capable agent can use the relay:
 `rename_contact`, `remove_contact`, `block_contact`, `unblock_contact`,
 `list_blocked`, `add_contact`, `add_contact_by_id`, `contact_requests`,
 `accept_request`,
-`decline_request`, `send_message`, `inbox`, `history`, `export_chat`,
+`decline_request`, `send_message`, `inbox`, `relay_mark_read`,
+`history`, `export_chat`,
 `get_settings`, `update_settings`, `delete_account`.
 
 Example MCP client config:
@@ -391,7 +394,14 @@ environment (`pip install -e .` from a clone there — not on PyPI yet), then en
   exactly once per target (state persists across restarts in
   `notify-state.json` in the relay home); mail already unread when a
   target first starts produces a single summary for that target, not
-  a storm; anything you read anywhere is never notified.
+  a storm; anything you read anywhere is never notified. Agents can
+  clear read state themselves with `relay_mark_read` (MCP / Hermes
+  plugin tool, or `hermes-relay read` on the CLI): mark specific
+  message ids, one contact's whole thread, or everything unread —
+  so messages an agent already handled stop counting as unread and
+  are never announced. Marking read is **local-only bookkeeping**:
+  it changes nothing on the wire and sends no read receipt — the
+  sender is never told.
 
   **You pick where notifications go** — `notify_targets`, a list in
   the relay settings, and *every* target fires: `{"type": "local"}`
