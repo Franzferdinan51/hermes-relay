@@ -106,6 +106,30 @@ first so the history is visible.
         traversal speed on the real network is the open question this
         item exists to answer. Nothing gates on it: failures degrade
         to queued lookups + the invite flow.
+        **Second attempt 2026-12-12 (fix-sweep lane g, staged probe
+        from the author's Mac, throwaway identity):** publish still
+        fails on the real network, now pinpointed. Bootstrap answers
+        (2 of 4 seeds: router.bittorrent.com and router.utorrent.com
+        are the same server; dht.transmissionbt.com and
+        dht.libtorrent.org resolve IPv6-first and this client is
+        IPv4-only, so those seeds never answer). find_node/get
+        traversal completes (`available()` true), but every walk burns
+        the full 25 s deadline — there is no early exit when the
+        closest set stabilizes. The BEP 44 put stage never fires:
+        `_put` skips every candidate because the final closest-8 list
+        carries **no write tokens** — tokens are captured only from
+        direct `get` responses, nodes learned from `nodes` blobs carry
+        `token=None`, and in two independent probes 0/8 final
+        candidates held a token, so zero puts are ever sent.
+        `publish()` returned False after ~109 s; a fresh lookup found
+        nothing. Fix direction for whoever picks this up: prefer
+        token-bearing responders in the final candidate selection (or
+        re-query the finalists with `get` to harvest tokens before
+        putting), resolve A records explicitly for the bootstrap
+        seeds, and give the walk a convergence early-exit. Until then,
+        live add-by-ID over the real Mainline DHT is **unproven —
+        treat discovery as best-effort and the invite flow as the
+        reliable path.**
 
 ### Forward secrecy via one-time prekeys (PQXDH-style)
 - **What:** contacts exchange batches of signed one-time prekeys
