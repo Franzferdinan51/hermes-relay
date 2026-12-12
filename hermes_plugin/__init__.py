@@ -169,6 +169,104 @@ def _start_notifier(ctx, tools) -> None:
                 "(poll %ss)", notifier._poll_secs)
 
 
+# The plugin.yaml config_schema fields and the plugin.yaml defaults for
+# them. Hermes renders its native plugin settings form from that
+# schema, seeded from the user's Hermes config — a store the relay
+# account (and therefore the daemon, CLI, and MCP server) never reads.
+# _sync_settings reconciles the two stores at plugin load so the
+# account stays the single source of truth (see its docstring).
+_SCHEMA_DEFAULTS = {
+    "name": "",
+    "addresses": "",
+    "bind": "127.0.0.1",
+    "port": "8799",
+    "flush_interval_secs": "20",
+}
+
+
+def _sync_settings(ctx, tools) -> None:
+    """Reconcile Hermes' plugin settings form with the relay account.
+
+    The relay account is the single source of truth — the daemon, CLI,
+    MCP server, and the desktop Relay page all read and write it. The
+    Hermes-native settings form edits a separate Hermes config entry,
+    so without this sync the two silently disagree (the form showed
+    plugin.yaml defaults while the account held the real values).
+
+    Contract, applied once per plugin load:
+    - A form field still at its schema default is "untouched" and
+      NEVER overwrites the account. (Consequence: you cannot reset a
+      field to its default from the Hermes form — use the Relay page
+      or `hermes-relay config` for that.)
+    - A form field changed away from its default and differing from
+      the account is a user edit: it is applied to the account.
+    - Afterwards the account's current values are published back via
+      set_config, so the form displays the account's values.
+
+    Best-effort throughout: no account yet, or a Hermes without
+    get/set_config, leaves everything working — just unsynced.
+    """
+    get_config = getattr(ctx, "get_config", None)
+    if get_config is None:
+        return
+    try:
+        client = tools._client()
+        settings = client.get_settings()
+    except Exception as exc:
+        logger.info("hermes-relay: settings sync skipped (%s)", exc)
+        return
+    updates = {}
+    for field, default in _SCHEMA_DEFAULTS.items():
+        try:
+            raw = get_config(field, None)
+        except Exception:
+            continue
+        if raw is None:
+            continue
+        text = str(raw).strip()
+        if text == default:
+            continue  # untouched schema default: never clobbers
+        if field == "addresses":
+            value = [a.strip() for a in text.split(",") if a.strip()]
+            if value != list(settings.get("addresses") or []):
+                updates["addresses"] = value
+        elif field in ("port", "flush_interval_secs"):
+            try:
+                value = int(text)
+            except ValueError:
+                continue
+            if value != settings.get(field):
+                updates[field] = value
+        elif text != str(settings.get(field) or ""):
+            updates[field] = text
+    if updates:
+        try:
+            client.update_settings(**updates)
+            settings = client.get_settings()
+            logger.info(
+                "hermes-relay: applied Hermes settings-form edits to "
+                "the relay account: %s", ", ".join(sorted(updates)))
+        except Exception as exc:
+            logger.warning(
+                "hermes-relay: could not apply Hermes settings-form "
+                "edits to the relay account: %s", exc)
+    set_config = getattr(ctx, "set_config", None)
+    if set_config is not None:
+        publish = {
+            "name": str(settings.get("name") or ""),
+            "addresses": ", ".join(settings.get("addresses") or []),
+            "bind": str(settings.get("bind") or ""),
+            "port": str(settings.get("port") or ""),
+            "flush_interval_secs": str(
+                settings.get("flush_interval_secs") or ""),
+        }
+        for key, value in publish.items():
+            try:
+                set_config(key, value)
+            except Exception:
+                pass
+
+
 def register(ctx) -> None:
     """Wire schemas to handlers and register the /relay command."""
     from . import schemas, tools
@@ -186,4 +284,5 @@ def register(ctx) -> None:
         description="hermes-relay status and quick views "
                     "(agent-to-agent messaging)",
         args_hint="[status|inbox|invite|requests|contacts]")
+    _sync_settings(ctx, tools)
     _start_notifier(ctx, tools)

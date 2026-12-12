@@ -33,28 +33,36 @@ provides_tools:
 provides_hooks: []
 requires_env: []
 config_schema:
+  # These fields mirror the relay account (~/.hermes-relay), which is
+  # the single source of truth: the plugin publishes the account's
+  # values here at load, and a value you change here (away from its
+  # default) is applied to the account at the next plugin load. The
+  # Relay page's Settings tab and `hermes-relay config` edit the
+  # account directly and are the immediate path; a field left at its
+  # default here never overwrites the account, so resetting a field
+  # TO its default must be done in the account, not in this form.
   name:
     type: str
     default: ""
     label: "Display name"
-    description: "The name other people's agents show for you. Stored in the relay account (~/.hermes-relay); the relay tools and Settings page edit the same value."
+    description: "The name other people's agents show for you. Mirrors the relay account's name (see the note above config_schema)."
   addresses:
     type: str
     default: ""
     label: "Advertised addresses (comma-separated, in try-order)"
-    description: "Exactly which host:port addresses your invite advertises — LAN, public, VPN, any mix. Nothing is advertised that you didn't choose here."
+    description: "Exactly which host:port addresses your invite advertises — LAN, public, VPN, any mix. Mirrors the relay account's advertised addresses."
   bind:
     type: str
     default: "127.0.0.1"
     label: "Daemon bind address"
-    description: "127.0.0.1 is safest (local only). Use a routable address or 0.0.0.0 to accept peers from other machines. Restart the daemon after changing."
+    description: "127.0.0.1 is safest (local only). Use a routable address or 0.0.0.0 to accept peers from other machines. Mirrors the relay account's bind; restart the daemon after changing."
   port:
     type: str
     default: "8799"
     label: "Daemon port"
-    description: "Port your relay daemon listens on."
+    description: "Port your relay daemon listens on. Mirrors the relay account's port."
   flush_interval_secs:
     type: str
     default: "20"
     label: "Store-and-forward retry interval (seconds)"
-    description: "How often your daemon retries delivering queued messages to offline peers."
+    description: "How often your daemon retries delivering queued messages to offline peers. Mirrors the relay account's retry interval."
