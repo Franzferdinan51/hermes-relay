@@ -50,6 +50,8 @@ class RelayClient:
         self.identity = load_identity_at(self.home)
         self.store = Store(self.home / DBFILE)
         self._local_box = nacl.secret.SecretBox(b64d(self.keyfile["local_key"]))
+        # Migrate any pre-fix plaintext queued intros to encrypted form.
+        self.store.encrypt_legacy_pending_intros(self._local_box)
         # Discovery backend for add-by-ID. Constructing the default
         # (Mainline DHT) does no I/O; tests inject FakeDHT/NullDiscovery.
         # The keyfile's discovery=off setting is honored here too, not
@@ -218,7 +220,13 @@ class RelayClient:
             raise RelayError("that's your own relay id")
         card = resolve_card(self.discovery, relay_id)
         if card is None:
-            self.store.add_pending_lookup("relay_id", relay_id, intro)
+            # The queued intro is message text: store it encrypted under
+            # the local data key (audit 2026-12-12 — it was plaintext in
+            # relay.db). Prefix marks the format; the daemon decrypts on
+            # retry, owner-facing listings decrypt for display.
+            stored_intro = ("enc1:" + self._encrypt_local(intro)) \
+                if intro else None
+            self.store.add_pending_lookup("relay_id", relay_id, stored_intro)
             return {"relay_id": relay_id, "status": "pending_resolution",
                     "request_sent": False, "queued": True,
                     "note": "could not resolve this relay id yet — "
@@ -265,7 +273,15 @@ class RelayClient:
             "(hr_…), or a host:port address")
 
     def pending_lookups(self):
-        return self.store.list_pending_lookups()
+        rows = self.store.list_pending_lookups()
+        for row in rows:
+            intro = row.get("intro")
+            if intro and intro.startswith("enc1:"):
+                try:
+                    row["intro"] = self._decrypt_local(intro[5:])
+                except Exception:
+                    row["intro"] = None  # undecryptable: never show ct
+        return rows
 
     def cancel_lookup(self, target: str) -> bool:
         """Cancel a queued add-by-ID / add-by-address intent."""

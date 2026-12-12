@@ -61,8 +61,19 @@ class RelayDaemon:
                  flush_interval: float | None = None, discovery=None):
         self.home = Path(home)
         keyfile = load_keyfile_at(self.home)
+        self._local_key = keyfile.get("local_key", "")
         self.identity = load_identity_at(self.home)
         self.store = Store(self.home / DBFILE)
+        # Migrate any pre-fix plaintext queued intros to encrypted form
+        # (the daemon may be the first post-fix process to open the DB).
+        if self._local_key:
+            try:
+                import nacl.secret
+                from .crypto import b64d as _b64d
+                self.store.encrypt_legacy_pending_intros(
+                    nacl.secret.SecretBox(_b64d(self._local_key)))
+            except Exception:
+                pass
         self.host = host if host is not None else keyfile.get("bind", "127.0.0.1")
         self.port = port if port is not None else int(keyfile.get("port", 8799))
         self.flush_interval = flush_interval if flush_interval is not None \
@@ -247,6 +258,24 @@ class RelayDaemon:
             if self._stop.wait(self.discovery_interval):
                 break
 
+    def _stored_intro(self, stored):
+        """Decrypt a queued lookup intro stored by the client
+        (``enc1:`` + SecretBox under the local data key, audit
+        2026-12-12). Legacy un-prefixed rows pass through as-is;
+        an undecryptable row yields no intro rather than sending
+        ciphertext as if it were the user's text."""
+        if not stored:
+            return None
+        if not stored.startswith("enc1:"):
+            return stored
+        try:
+            import nacl.secret
+            from .crypto import b64d
+            box = nacl.secret.SecretBox(b64d(self._local_key))
+            return box.decrypt(b64d(stored[5:])).decode("utf-8")
+        except Exception:
+            return None
+
     def _flush_pending_lookups(self):
         """Retry queued add-by-ID / add-by-address intents.
 
@@ -278,7 +307,7 @@ class RelayDaemon:
                         status="pending_out")
                     request = build_contact_request(
                         self.identity, self.my_addresses(), card,
-                        row.get("intro"))
+                        self._stored_intro(row.get("intro")))
                     send_first(card_addresses(card),
                                "/v1/contact-request", request)
                     self.store.delete_pending_lookup(row["id"])

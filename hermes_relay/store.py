@@ -21,7 +21,7 @@ import time
 import uuid
 from pathlib import Path
 
-from .crypto import fingerprint_of
+from .crypto import b64d, b64e, fingerprint_of
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS contacts (
@@ -369,6 +369,46 @@ class Store:
             "SELECT * FROM pending_lookups WHERE kind=? AND target=?",
             (kind, target)).fetchone()
         return dict(row)
+
+    def encrypt_legacy_pending_intros(self, box) -> int:
+        """Migrate queued lookup intros written before the
+        encrypt-at-rest fix (audit 2026-12-12) from plaintext to
+        ``enc1:`` SecretBox form under the account's local key.
+        A row already starting with the marker counts as encrypted
+        only if it actually decrypts under *box* — a legacy intro
+        whose text happens to start with ``enc1:`` is encrypted
+        whole. Returns the number of rows migrated."""
+        migrated = 0
+        for row in self.list_pending_lookups():
+            intro = row.get("intro")
+            if not intro:
+                continue
+            if intro.startswith("enc1:"):
+                try:
+                    box.decrypt(b64d(intro[5:]))
+                    continue
+                except Exception:
+                    pass
+            self.update_pending_lookup_intro(
+                row["id"], "enc1:" + b64e(box.encrypt(intro.encode("utf-8"))))
+            migrated += 1
+        if migrated:
+            # An UPDATE alone leaves the old plaintext in WAL/freelist
+            # pages; checkpoint + VACUUM so the bytes actually leave
+            # the file.
+            try:
+                self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                self.conn.execute("VACUUM")
+                self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except Exception:
+                pass
+        return migrated
+
+    def update_pending_lookup_intro(self, lookup_id: int, intro):
+        self.conn.execute(
+            "UPDATE pending_lookups SET intro=? WHERE id=?",
+            (intro, lookup_id))
+        self.conn.commit()
 
     def list_pending_lookups(self, kind: str | None = None):
         if kind:
