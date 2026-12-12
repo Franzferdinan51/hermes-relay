@@ -213,6 +213,9 @@ def verify_endpoint_record(record: dict, relay_id: str,
         raise ValueError("record expired")
     if float(record.get("ts", 0)) > now + MAX_CLOCK_SKEW:
         raise ValueError("record timestamp is implausibly in the future")
+    if float(record.get("exp", 0)) - float(record.get("ts", 0)) \
+            > RECORD_TTL_SECS + MAX_CLOCK_SKEW:
+        raise ValueError("record lifetime exceeds the protocol maximum")
     addresses = [a for a in (record.get("addresses") or []) if a]
     return {
         "name": record.get("name", ""),
@@ -313,7 +316,8 @@ class FakeDHT:
 #
 # Wire layout for one endpoint record (~9 KB of canonical JSON):
 #   * the record bytes are split into <=900-byte chunks; each chunk is
-#     stored as an IMMUTABLE item (target = SHA-1 of the chunk);
+#     stored as an IMMUTABLE item (target = SHA-1 of the bencoded
+#     chunk value, per BEP 44);
 #   * one MUTABLE item under the owner's signing key (target =
 #     SHA-1(sign_pub), exactly the Relay ID's lookup half) holds a
 #     manifest: {seq, n, len, exp, h: concatenated chunk SHA-1s}.
@@ -379,6 +383,14 @@ def _bdecode(data: bytes, i: int = 0):
     j = data.index(b":", i)
     size = int(data[i:j])
     return data[j + 1:j + 1 + size], j + 1 + size
+
+
+def _immutable_target(chunk: bytes) -> bytes:
+    """BEP 44 immutable target: SHA-1 of the BENCODED value, not of the
+    raw bytes — the spec hashes the value as it appears on the wire
+    (length prefix included). Getting this wrong stores chunks where
+    no lookup will ever find them."""
+    return hashlib.sha1(_bencode(chunk)).digest()
 
 
 def _distance(node_id: bytes, target: bytes) -> int:
@@ -510,7 +522,8 @@ class MainlineDHT:
         _nodes, values = self._closest(target, want_values=True)
         for resp in values:
             v = resp.get(b"v")
-            if isinstance(v, bytes) and hashlib.sha1(v).digest() == target:
+            if isinstance(v, bytes) \
+                    and _immutable_target(v) == target:
                 return v
         return None
 
@@ -528,7 +541,7 @@ class MainlineDHT:
         return ok
 
     def _put_immutable(self, chunk: bytes) -> bool:
-        return self._put(hashlib.sha1(chunk).digest(), {b"v": chunk})
+        return self._put(_immutable_target(chunk), {b"v": chunk})
 
     def _put_mutable(self, identity, manifest: dict, seq: int) -> bool:
         sign_key = identity.sign_key
@@ -555,14 +568,18 @@ class MainlineDHT:
                       for i in range(0, len(raw), _CHUNK_SIZE)]
             if len(chunks) > _MAX_CHUNKS:
                 return False
-            for chunk in chunks:
-                self._put_immutable(chunk)  # best effort per chunk
+            # Best effort per chunk, in parallel — each chunk routes to
+            # a different part of the DHT, and serial traversals made a
+            # single publication take minutes on a slow network.
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                list(pool.map(self._put_immutable, chunks))
             manifest = {
                 b"seq": int(record["seq"]),
                 b"n": len(chunks),
                 b"len": len(raw),
                 b"exp": int(record["exp"]),
-                b"h": b"".join(hashlib.sha1(c).digest() for c in chunks),
+                b"h": b"".join(_immutable_target(c) for c in chunks),
             }
             return self._put_mutable(identity, manifest, int(record["seq"]))
         except Exception:

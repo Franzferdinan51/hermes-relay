@@ -154,6 +154,58 @@ def test_mainline_lookup_of_malformed_id_is_none_without_network():
     assert resolve_card(NullDiscovery(), "hr_whatever") is None
 
 
+def test_immutable_target_is_bencode_hash():
+    """BEP 44 hashes the BENCODED value for immutable targets — the
+    raw-bytes hash stores chunks where no lookup finds them (Codex
+    review catch, verified against the spec)."""
+    import hashlib
+    from hermes_relay.discovery import _bencode, _immutable_target
+    chunk = b"x" * 900
+    assert _immutable_target(chunk) == \
+        hashlib.sha1(_bencode(chunk)).digest()
+    assert _immutable_target(chunk) != hashlib.sha1(chunk).digest()
+    assert _bencode(chunk) == b"900:" + chunk
+
+
+def test_mainline_manifest_uses_bencode_targets(monkeypatch):
+    """publish() must point the manifest at the same targets the chunk
+    puts used — captured hermetically by stubbing the network puts."""
+    from hermes_relay.discovery import _immutable_target
+    backend = MainlineDHT()
+    stored, manifest_seen = [], {}
+
+    def fake_put_immutable(chunk):
+        stored.append(chunk)
+        return True
+
+    def fake_put_mutable(identity, manifest, seq):
+        manifest_seen.update(manifest)
+        return True
+
+    monkeypatch.setattr(backend, "_put_immutable", fake_put_immutable)
+    monkeypatch.setattr(backend, "_put_mutable", fake_put_mutable)
+    ident = new_identity("Alice")
+    record = build_endpoint_record(ident, ["192.0.2.10:8799"])
+    assert backend.publish(ident, record)
+    raw = canonical_json(record)
+    chunks = [raw[i:i + 900] for i in range(0, len(raw), 900)]
+    assert b"".join(stored) == raw
+    assert manifest_seen[b"h"] == b"".join(
+        _immutable_target(c) for c in chunks)
+    assert manifest_seen[b"n"] == len(chunks)
+
+
+def test_record_overlong_lifetime_rejected():
+    """A record claiming a lifetime beyond the protocol maximum is
+    non-conformant even when its owner signed it."""
+    ident = new_identity("Alice")
+    record = build_endpoint_record(ident, ["192.0.2.10:8799"])
+    record["exp"] = record["ts"] + 86400 * 30
+    record.update(ident.sign_dual(record))
+    with pytest.raises(ValueError):
+        verify_endpoint_record(record, identity_relay_id(ident))
+
+
 # ---------------------------------------------------------------------------
 # Add-by-ID end to end (two daemons, one fake DHT, ID only)
 # ---------------------------------------------------------------------------
@@ -267,6 +319,50 @@ def test_add_by_address_completes_on_accept(tmp_path):
     finally:
         alice.stop_daemon()
         bob.stop_daemon()
+
+
+def test_unrelated_accept_cannot_complete_address_lookup(tmp_path):
+    """While Bob has an address lookup pending for Alice's address, a
+    perfectly valid accept from MALLORY (whose card does not advertise
+    that address) must change nothing — otherwise any signer could
+    become an accepted contact uninvited (Codex review catch)."""
+    from hermes_relay.protocol import build_contact_accept
+    from helpers import Peer
+    dht = FakeDHT()
+    alice = Peer(tmp_path / "alice", "Alice", dht=dht)
+    bob = Peer(tmp_path / "bob", "Bob", dht=dht)
+    mallory = Peer(tmp_path / "mallory", "Mallory", dht=dht)
+    try:
+        bob.client.add_by_address(f"127.0.0.1:{alice.port}")
+        assert len(bob.client.pending_lookups()) == 1
+        # Mallory fires a valid dual-signed accept at Bob's daemon.
+        accept = build_contact_accept(mallory.client.identity,
+                                      mallory.client.my_addresses)
+        status, _ = bob.daemon.handle_contact_accept(accept, "127.0.0.1")
+        assert status == 202  # same generic response as always
+        assert bob.client.list_contacts() == []        # NOT accepted
+        assert len(bob.client.pending_lookups()) == 1  # lookup intact
+        # Alice's own accept (her card advertises the address) completes.
+        requests = alice.client.list_requests()
+        alice.client.accept_request(requests[0]["id"])
+        contacts = bob.client.list_contacts()
+        assert len(contacts) == 1
+        assert contacts[0]["name"] == "Alice"
+        assert contacts[0]["status"] == "accepted"
+    finally:
+        alice.stop_daemon()
+        bob.stop_daemon()
+        mallory.stop_daemon()
+
+
+def test_discovery_off_setting_honored_by_client(tmp_path):
+    solo = Peer(tmp_path / "solo", "Solo", start_daemon=False)
+    solo.client.update_settings(discovery="off")
+    fresh = RelayClient(solo.home)
+    assert isinstance(fresh.discovery, NullDiscovery)
+    other_id = identity_relay_id(new_identity("Other"))
+    result = fresh.add_contact_by_id(other_id)
+    assert result["queued"] is True
 
 
 def test_mcp_add_by_id(tmp_path):

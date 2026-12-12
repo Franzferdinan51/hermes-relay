@@ -52,8 +52,15 @@ class RelayClient:
         self._local_box = nacl.secret.SecretBox(b64d(self.keyfile["local_key"]))
         # Discovery backend for add-by-ID. Constructing the default
         # (Mainline DHT) does no I/O; tests inject FakeDHT/NullDiscovery.
-        self.discovery = discovery if discovery is not None \
-            else default_backend()
+        # The keyfile's discovery=off setting is honored here too, not
+        # just in the daemon (Codex review catch).
+        if discovery is not None:
+            self.discovery = discovery
+        elif self.keyfile.get("discovery", "on") == "off":
+            from .discovery import NullDiscovery
+            self.discovery = NullDiscovery()
+        else:
+            self.discovery = default_backend()
 
     @property
     def relay_id(self) -> str:

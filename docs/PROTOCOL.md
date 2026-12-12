@@ -301,11 +301,12 @@ A record is ~9 KB; a BEP 44 value is at most 1000 bytes. Storage is
 therefore two-tier:
 
 - the record's canonical bytes are split into ≤900-byte chunks, each
-  stored as a BEP 44 **immutable** item (target = SHA-1 of the chunk);
+  stored as a BEP 44 **immutable** item (target = SHA-1 of the
+  *bencoded* chunk value, as BEP 44 specifies — not of the raw bytes);
 - one BEP 44 **mutable** item under the owner's signing key (target =
   SHA-1(sign_pub) — the Relay ID's lookup half) holds a manifest:
   `{seq, n, len, exp, h}` where `h` is the concatenation of the
-  chunks' SHA-1 digests. The manifest's BEP 44 signature and `seq`
+  chunks' immutable targets. The manifest's BEP 44 signature and `seq`
   are BEP 44's own; `seq` is seconds-since-epoch and strictly
   increases per publication, so DHT nodes reject pointer rollbacks.
 
@@ -316,8 +317,9 @@ Given a Relay ID, a resolver MUST:
 1. parse the ID into (target, commitment);
 2. fetch the mutable item at `target`; require SHA-1(`k`) = target
    and a valid BEP 44 signature; take the highest `seq`;
-3. fetch each immutable chunk by its digest from the manifest
-   (verifying SHA-1 per chunk) and reassemble the record;
+3. fetch each immutable chunk by its target from the manifest
+   (verifying SHA-1 of the bencoded value per chunk) and reassemble
+   the record;
 4. verify the record itself, ALL of: its `relay_id` equals the
    queried ID; SHA-1(`sign_pub`) = target; the §1 commitment over its
    four public keys equals the ID's commitment; **both** signatures

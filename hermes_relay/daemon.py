@@ -172,19 +172,25 @@ class RelayDaemon:
             # Add-by-address completion: we sent a request to a bare
             # host:port without knowing any keys, so no pending_out
             # contact could exist. A *verified* accept (dual signatures
-            # checked above) against an outstanding address lookup
-            # completes the contact with the accept's real card. The
-            # accept doesn't say which address it answers, so it
-            # satisfies the oldest outstanding lookup.
-            lookups = self.store.list_pending_lookups(kind="address")
-            if lookups:
-                self.store.upsert_contact(
-                    sign_pub=sign_pub, box_pub=card.get("box_pub", ""),
-                    mlkem_pub=card.get("mlkem_pub", ""),
-                    mldsa_pub=card.get("mldsa_pub", ""),
-                    name=card.get("name", ""),
-                    addresses=card_addresses(card), status="accepted")
-                self.store.delete_pending_lookup(lookups[0]["id"])
+            # checked above) completes a lookup ONLY if the accepter's
+            # own signed card advertises the exact address we wrote
+            # to — binding the accept to the endpoint the user chose.
+            # An unrelated third party's accept, however valid, matches
+            # no lookup and changes nothing (Codex review catch: the
+            # unbound version let any signer become an accepted contact
+            # while a lookup was pending, bypassing the mutual-add
+            # gate).
+            accept_addrs = card_addresses(card)
+            for lookup in self.store.list_pending_lookups(kind="address"):
+                if lookup["target"] in accept_addrs:
+                    self.store.upsert_contact(
+                        sign_pub=sign_pub, box_pub=card.get("box_pub", ""),
+                        mlkem_pub=card.get("mlkem_pub", ""),
+                        mldsa_pub=card.get("mldsa_pub", ""),
+                        name=card.get("name", ""),
+                        addresses=accept_addrs, status="accepted")
+                    self.store.delete_pending_lookup(lookup["id"])
+                    break
         return 202, GENERIC_OK
 
     def handle_message(self, obj: dict, source_ip: str = ""):
@@ -250,10 +256,16 @@ class RelayDaemon:
         resend is a user action, as in v1). Address rows simply re-send
         the request; the peer's accept completes them (see
         handle_contact_accept). Address intents older than 7 days are
-        dropped as stale."""
+        dropped as stale. At most ONE relay-ID resolution happens per
+        flush cycle: a DHT lookup can take seconds, and queued-message
+        delivery must not queue behind discovery (Codex review catch)."""
+        resolutions = 0
         for row in self.store.list_pending_lookups():
             try:
                 if row["kind"] == "relay_id":
+                    if resolutions >= 1:
+                        continue
+                    resolutions += 1
                     card = resolve_card(self.discovery, row["target"])
                     if card is None:
                         continue

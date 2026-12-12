@@ -59,7 +59,14 @@ first so the history is visible.
         reachable advertised address at all.
   - [ ] Live-Mainline interop watch: periodic real-network publish/
         lookup smoke (kept out of CI by design — the suite is
-        hermetic against the fake).
+        hermetic against the fake). First attempt 2026-12-12
+        (`scripts/dht_smoke.py`, written by Muse Ember): publish did
+        not complete within the script's 240 s watchdog from the
+        author's network — the BEP 44 immutable-target bug Codex found
+        the same night (fixed in the follow-up commit) was one cause;
+        traversal speed on the real network is the open question this
+        item exists to answer. Nothing gates on it: failures degrade
+        to queued lookups + the invite flow.
 
 ### Forward secrecy via one-time prekeys (PQXDH-style)
 - **What:** contacts exchange batches of signed one-time prekeys
