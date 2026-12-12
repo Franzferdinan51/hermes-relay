@@ -74,16 +74,18 @@ def _relay_command(*args, **kwargs):
 _NOTIFIER = None
 
 
-def _make_inject(ctx, tools):
+def _make_inject(ctx):
     """Build the host-injection callable for the notify watcher.
 
     Uses PluginContext.inject_message — the host's plugin-triggered
-    turn API. Keyless by default (the host routes it to the profile's
-    open local session); when the account settings name a messaging
-    origin (notify_platform + notify_chat_id), the notification is
-    injected into that chat instead. Returns None when this host has
-    no inject_message (older Hermes), so the watcher simply never
-    starts."""
+    turn API — once per notify target: keyless for the local target
+    (the host routes it to the profile's open local session), with an
+    origin dict for chat targets. A chat target without a chat_id
+    resolves the platform's Hermes home channel at send time (see
+    home_channel.py); no resolvable home means the injection reports
+    refusal and the watcher retries at poll cadence. Returns None
+    when this host has no inject_message (older Hermes), so the
+    watcher simply never starts."""
     inject_message = getattr(ctx, "inject_message", None)
     if inject_message is None:
         logger.warning(
@@ -91,22 +93,26 @@ def _make_inject(ctx, tools):
             "inject_message; inbox notifications are unavailable")
         return None
 
-    def inject(text: str) -> bool:
-        origin = None
+    from .home_channel import resolve_home_channel
+
+    def inject(text: str, target: dict) -> bool:
         try:
-            settings = tools._client().get_settings()
-            platform = (settings.get("notify_platform") or "").strip()
-            chat_id = (settings.get("notify_chat_id") or "").strip()
-            if platform and chat_id:
+            if (target or {}).get("type") == "chat":
+                platform = (target.get("platform") or "").strip()
+                if not platform:
+                    return False
+                chat_id = (target.get("chat_id") or "").strip()
+                user_id = (target.get("user_id") or "").strip()
+                if not chat_id:
+                    home = resolve_home_channel(platform)
+                    if not home or not home.get("chat_id"):
+                        return False  # no home channel saved (yet)
+                    chat_id = home["chat_id"]
+                    user_id = user_id or home.get("user_id", "")
                 origin = {"platform": platform, "chat_id": chat_id,
                           "chat_type": "dm"}
-                user_id = (settings.get("notify_user_id") or "").strip()
                 if user_id:
                     origin["user_id"] = user_id
-        except Exception:
-            origin = None
-        try:
-            if origin is not None:
                 return bool(inject_message(text, origin=origin))
             return bool(inject_message(text))
         except Exception as exc:
@@ -140,7 +146,7 @@ def _start_notifier(ctx, tools) -> None:
         logger.info("hermes-relay: inbox notifications are off "
                     "(relay setting notify=off)")
         return
-    inject = _make_inject(ctx, tools)
+    inject = _make_inject(ctx)
     if inject is None:
         return
     from pathlib import Path

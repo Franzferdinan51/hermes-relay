@@ -161,16 +161,36 @@ def load_identity() -> Identity:
     return _identity_from_keyfile(data)
 
 
+# Non-key fields update_keyfile_at / update_keyfile may write. The
+# notify* fields MUST stay in this set: client.update_settings() writes
+# through here, and a field missing from the allowlist is silently
+# dropped — notification settings set via CLI/MCP/plugin never
+# persisted until they were added (regression-tested in
+# tests/test_notify_targets.py).
+SETTINGS_FIELDS = {"name", "address", "addresses", "port", "bind",
+                   "flush_interval_secs", "discovery",
+                   "discovery_interval_secs",
+                   "notify", "notify_poll_secs", "notify_platform",
+                   "notify_chat_id", "notify_user_id", "notify_targets"}
+
+
+def _apply_fields(data: dict, fields: dict, allowed: set) -> None:
+    for key, value in fields.items():
+        if key not in allowed:
+            continue
+        if key == "notify_targets" and value is None:
+            # None means "clear the stored list" — the effective
+            # targets are then derived from the legacy fields again.
+            data.pop("notify_targets", None)
+        else:
+            data[key] = value
+
+
 def update_keyfile_at(home, **fields) -> dict:
     """Update non-key fields in the keyfile at *home*, preserving keys."""
     home = Path(home)
     data = load_keyfile_at(home)
-    allowed = {"name", "address", "addresses", "port", "bind",
-               "flush_interval_secs", "discovery",
-               "discovery_interval_secs"}
-    for key, value in fields.items():
-        if key in allowed:
-            data[key] = value
+    _apply_fields(data, fields, SETTINGS_FIELDS)
     if "addresses" in fields:
         addrs = [a for a in (fields["addresses"] or []) if a]
         data["addresses"] = addrs
@@ -209,12 +229,10 @@ def addresses_of(keyfile: dict) -> list:
 
 
 def update_keyfile(**fields) -> dict:
-    """Update non-key fields (name/addresses/port/bind) preserving keys."""
+    """Update non-key fields (name/addresses/port/bind/settings)
+    preserving keys."""
     data = load_keyfile()
-    allowed = {"name", "address", "addresses", "port", "bind"}
-    for key, value in fields.items():
-        if key in allowed:
-            data[key] = value
+    _apply_fields(data, fields, SETTINGS_FIELDS)
     path = keyfile_path()
     tmp = path.with_suffix(".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)

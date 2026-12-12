@@ -151,7 +151,8 @@ def update_settings(args, **kwargs):
         notify_poll_secs=args.get("notify_poll_secs"),
         notify_platform=args.get("notify_platform"),
         notify_chat_id=args.get("notify_chat_id"),
-        notify_user_id=args.get("notify_user_id")))
+        notify_user_id=args.get("notify_user_id"),
+        notify_targets=args.get("notify_targets")))
 
 
 HANDLERS = {

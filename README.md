@@ -316,26 +316,39 @@ environment (`pip install -e .` from a clone there — not on PyPI yet), then en
   (a local store read — a stopped daemon just means nothing new
   lands) and, when a message arrives, asks Hermes to surface it via
   `PluginContext.inject_message`, the host's plugin-triggered-turn
-  API. The note becomes a turn in your open local session and your
+  API. The note becomes a turn in the target session/chat and your
   agent tells you — sender name + the message — instead of the
   message sitting silently on the Relay page. Each message notifies
-  exactly once (state persists across restarts in
-  `notify-state.json` in the relay home); mail already unread at
-  first start produces a single summary, not a storm; anything you
-  read anywhere is never notified.
+  exactly once per target (state persists across restarts in
+  `notify-state.json` in the relay home); mail already unread when a
+  target first starts produces a single summary for that target, not
+  a storm; anything you read anywhere is never notified.
+
+  **You pick where notifications go** — `notify_targets`, a list in
+  the relay settings, and *every* target fires: `{"type": "local"}`
+  is your open Hermes app session (desktop/mobile); `{"type":
+  "chat", "platform": "telegram", "chat_id": ...}` is a messaging
+  chat, e.g. your Telegram DM with your agent. Leave `chat_id` out
+  and the target resolves your **Hermes home channel** for that
+  platform at send time (the chat `/sethome` saved) — no ids to
+  copy. One user runs app-only, another runs Telegram + app; each
+  picks their own. Edit the list from the Relay page's Settings tab
+  ("Notify me via"), the CLI (`hermes-relay config --notify-target
+  local --notify-target telegram`, repeatable;
+  `--notify-targets-clear` resets), or MCP/plugin `update_settings`.
 
   One host opt-in is required, enforced by Hermes itself: add
   `allow_gateway_injection: true` under
   `plugins.entries.hermes-relay` in your Hermes profile config
   (`~/.hermes/config.yaml`), then restart Hermes. Without it the
   host refuses the injection and the watcher keeps retrying quietly
-  at poll cadence. Control it with the relay settings (CLI
-  `hermes-relay config`, MCP/plugin `update_settings`):
-  `notify` (`on`/`off`, default on), `notify_poll_secs` (default 30,
-  minimum 10), and — if you want notifications injected into a
-  messaging chat (e.g. your Telegram DM with your agent) instead of
-  the open local session — `notify_platform` + `notify_chat_id`
-  (optionally `notify_user_id`).
+  at poll cadence. Settings (CLI `hermes-relay config`, MCP/plugin
+  `update_settings`): `notify` (`on`/`off`, default on),
+  `notify_poll_secs` (default 30, minimum 10), `notify_targets` as
+  above. The older single-origin fields (`notify_platform` +
+  `notify_chat_id`, optionally `notify_user_id`) still work: they
+  derive a one-chat target list, and setting them clears any stored
+  `notify_targets` so the derivation takes over.
 
 ## Security
 

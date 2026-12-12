@@ -33,6 +33,77 @@ class RelayError(Exception):
     pass
 
 
+def normalize_notify_target(raw) -> dict | None:
+    """Validate + normalize one notify target. Returns None when the
+    value can't be a target. A target is either the open local Hermes
+    session ({"type": "local"}) or a messaging chat
+    ({"type": "chat", "platform": ..., "chat_id": ... (optional),
+    "user_id": ... (optional)}). A chat target without a chat_id means
+    "the platform's home channel", resolved at send time."""
+    if not isinstance(raw, dict):
+        return None
+    ttype = str(raw.get("type") or "").strip().lower()
+    if ttype == "local":
+        return {"type": "local"}
+    if ttype == "chat":
+        platform = str(raw.get("platform") or "").strip().lower()
+        if not platform:
+            return None
+        target = {"type": "chat", "platform": platform}
+        chat_id = str(raw.get("chat_id") or "").strip()
+        user_id = str(raw.get("user_id") or "").strip()
+        if chat_id:
+            target["chat_id"] = chat_id
+        if user_id:
+            target["user_id"] = user_id
+        return target
+    return None
+
+
+def derive_notify_targets(keyfile: dict) -> list:
+    """The effective notify targets for a keyfile: the stored
+    ``notify_targets`` list when present, else derived from the legacy
+    single-origin fields (notify_platform/chat_id/user_id). An absent
+    or empty list means the default: the local session only."""
+    stored = keyfile.get("notify_targets")
+    if isinstance(stored, list):
+        out = [t for t in (normalize_notify_target(x) for x in stored)
+               if t is not None]
+        return out or [{"type": "local"}]
+    platform = (keyfile.get("notify_platform") or "").strip()
+    if platform:
+        target = {"type": "chat", "platform": platform}
+        chat_id = (keyfile.get("notify_chat_id") or "").strip()
+        user_id = (keyfile.get("notify_user_id") or "").strip()
+        if chat_id:
+            target["chat_id"] = chat_id
+        if user_id:
+            target["user_id"] = user_id
+        return [target]
+    return [{"type": "local"}]
+
+
+def parse_notify_target_spec(spec: str) -> dict:
+    """Parse a CLI notify-target spec: ``local``,
+    ``PLATFORM`` (home channel), ``PLATFORM:CHAT_ID`` or
+    ``PLATFORM:CHAT_ID:USER_ID``."""
+    text = (spec or "").strip()
+    if text.lower() == "local":
+        return {"type": "local"}
+    parts = text.split(":")
+    platform = parts[0].strip().lower()
+    if not platform or len(parts) > 3:
+        raise RelayError(f"invalid notify target: {spec!r} (want "
+                         "local | PLATFORM | PLATFORM:CHAT_ID"
+                         "[:USER_ID])")
+    target = {"type": "chat", "platform": platform}
+    if len(parts) >= 2 and parts[1].strip():
+        target["chat_id"] = parts[1].strip()
+    if len(parts) == 3 and parts[2].strip():
+        target["user_id"] = parts[2].strip()
+    return target
+
+
 def _looks_like_address(text: str) -> bool:
     """Loose host:port shape check for the paste-box add (the transport
     stays the judge of reachability; this only routes the input)."""
@@ -123,6 +194,9 @@ class RelayClient:
     # Hermes plugin, and the page UI. The keyfile is the source of truth.
     # ------------------------------------------------------------------
     def get_settings(self) -> dict:
+        targets = derive_notify_targets(self.keyfile)
+        first_chat = next((t for t in targets if t["type"] == "chat"),
+                          None)
         return {
             "name": self.identity.name,
             "relay_id": self.relay_id,
@@ -135,9 +209,16 @@ class RelayClient:
                 "discovery_interval_secs", 600),
             "notify": self.keyfile.get("notify", "on"),
             "notify_poll_secs": self.keyfile.get("notify_poll_secs", 30),
-            "notify_platform": self.keyfile.get("notify_platform", ""),
-            "notify_chat_id": self.keyfile.get("notify_chat_id", ""),
-            "notify_user_id": self.keyfile.get("notify_user_id", ""),
+            # The effective target list is the real setting; the legacy
+            # single-origin fields mirror its first chat target so
+            # older readers keep making sense.
+            "notify_targets": targets,
+            "notify_platform": first_chat["platform"] if first_chat
+                               else "",
+            "notify_chat_id": first_chat.get("chat_id", "") if first_chat
+                              else "",
+            "notify_user_id": first_chat.get("user_id", "") if first_chat
+                              else "",
             "home": str(self.home),
         }
 
@@ -145,7 +226,8 @@ class RelayClient:
                         port=None, flush_interval_secs=None, discovery=None,
                         discovery_interval_secs=None, notify=None,
                         notify_poll_secs=None, notify_platform=None,
-                        notify_chat_id=None, notify_user_id=None) -> dict:
+                        notify_chat_id=None, notify_user_id=None,
+                        notify_targets=None) -> dict:
         fields = {}
         if name is not None:
             fields["name"] = name
@@ -179,6 +261,26 @@ class RelayClient:
             fields["notify_chat_id"] = str(notify_chat_id).strip()
         if notify_user_id is not None:
             fields["notify_user_id"] = str(notify_user_id).strip()
+        if notify_targets is not None:
+            if not isinstance(notify_targets, (list, tuple)):
+                raise RelayError("notify_targets must be a list")
+            normalized = []
+            for raw in notify_targets:
+                target = normalize_notify_target(raw)
+                if target is None:
+                    raise RelayError(
+                        f"invalid notify target: {raw!r} (want "
+                        '{"type": "local"} or {"type": "chat", '
+                        '"platform": ..., "chat_id": ...})')
+                normalized.append(target)
+            # An explicit [] stores as-is; get_settings reports the
+            # effective default ([local]) for it.
+            fields["notify_targets"] = normalized
+        elif any(v is not None for v in
+                 (notify_platform, notify_chat_id, notify_user_id)):
+            # Legacy single-origin fields were touched: clear any
+            # stored target list so derivation from them takes over.
+            fields["notify_targets"] = None
         if fields:
             self.keyfile = update_keyfile_at(self.home, **fields)
             if name is not None:

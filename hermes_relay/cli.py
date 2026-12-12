@@ -124,19 +124,39 @@ def cmd_config(args):
         fields["notify_chat_id"] = args.notify_chat_id
     if args.notify_user_id is not None:
         fields["notify_user_id"] = args.notify_user_id
+    if any(v is not None for v in (args.notify_platform,
+                                   args.notify_chat_id,
+                                   args.notify_user_id)):
+        # Legacy single-origin fields win: clear any stored target
+        # list so derivation from them takes over again.
+        fields["notify_targets"] = None
+    if args.notify_targets_clear:
+        fields["notify_targets"] = []
+    elif args.notify_target:
+        from .client import parse_notify_target_spec
+        fields["notify_targets"] = [
+            parse_notify_target_spec(spec) for spec in args.notify_target]
     if changed:
         if not addrs:
             raise RelayError("invite must advertise at least one address")
         fields["addresses"] = addrs
     if not fields:
+        from .client import derive_notify_targets
+        targets = derive_notify_targets(data)
+        first_chat = next((t for t in targets if t["type"] == "chat"),
+                          None)
         _print({"name": data.get("name"), "addresses": addresses_of(data),
                 "port": data.get("port"), "bind": data.get("bind"),
                 "flush_interval_secs": data.get("flush_interval_secs", 20),
                 "notify": data.get("notify", "on"),
                 "notify_poll_secs": data.get("notify_poll_secs", 30),
-                "notify_platform": data.get("notify_platform", ""),
-                "notify_chat_id": data.get("notify_chat_id", ""),
-                "notify_user_id": data.get("notify_user_id", "")},
+                "notify_targets": targets,
+                "notify_platform": first_chat["platform"] if first_chat
+                                   else "",
+                "notify_chat_id": first_chat.get("chat_id", "")
+                                  if first_chat else "",
+                "notify_user_id": first_chat.get("user_id", "")
+                                  if first_chat else ""},
                args.json)
         return 0
     update_keyfile_at(home, **fields)
@@ -572,6 +592,16 @@ def build_parser() -> argparse.ArgumentParser:
                    help="chat id for --notify-platform")
     p.add_argument("--notify-user-id", metavar="ID",
                    help="optional user id for the notify origin")
+    p.add_argument("--notify-target", action="append", default=None,
+                   metavar="SPEC",
+                   help="a notification target, repeatable — the given "
+                        "targets replace the stored list. SPEC is "
+                        "'local' (the open Hermes app session), "
+                        "'PLATFORM' (that platform's Hermes home "
+                        "channel), or 'PLATFORM:CHAT_ID[:USER_ID]'")
+    p.add_argument("--notify-targets-clear", action="store_true",
+                   help="clear the stored notification target list "
+                        "(back to the default: local session only)")
     p.set_defaults(fn=cmd_config)
 
     p = sub.add_parser("daemon", help="control the relay daemon")

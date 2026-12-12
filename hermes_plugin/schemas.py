@@ -146,14 +146,34 @@ GET_SETTINGS = _schema(
     "daemon bind/port, store-and-forward retry interval.",
     {})
 
+_NOTIFY_TARGETS = {
+    "type": "array",
+    "description": "where arrival notifications go; every target "
+                   "fires. Each item is {\"type\": \"local\"} (the "
+                   "open Hermes app session) or {\"type\": \"chat\", "
+                   "\"platform\": ..., \"chat_id\": ... (optional — "
+                   "omitted means the platform's Hermes home "
+                   "channel), \"user_id\": ... (optional)}. An empty "
+                   "list resets to the local session only.",
+    "items": {"type": "object",
+              "properties": {
+                  "type": {"type": "string", "enum": ["local", "chat"]},
+                  "platform": _STR,
+                  "chat_id": _STR,
+                  "user_id": _STR},
+              "required": ["type"]}}
+
 UPDATE_SETTINGS = _schema(
     "relay_update_settings",
     "Update hermes-relay settings (only provided fields change). "
     "bind/port apply on daemon restart; the rest apply immediately. "
     "notify* fields control inbox arrival notifications in Hermes: "
-    "notify on/off, notify_poll_secs, and an optional messaging "
-    "origin (notify_platform + notify_chat_id [+ notify_user_id]) "
-    "to deliver notifications into instead of the open local session.",
+    "notify on/off, notify_poll_secs, and notify_targets — the list "
+    "of places notifications are delivered (the open local session "
+    "and/or messaging chats such as the user's Telegram DM; every "
+    "target fires). The legacy notify_platform/notify_chat_id/"
+    "notify_user_id fields set a single chat origin and clear any "
+    "stored target list.",
     {"name": _STR,
      "addresses": {"type": "array", "items": _STR},
      "bind": _STR,
@@ -161,6 +181,7 @@ UPDATE_SETTINGS = _schema(
      "flush_interval_secs": {"type": "integer"},
      "notify": {"type": "string", "enum": ["on", "off"]},
      "notify_poll_secs": {"type": "integer"},
+     "notify_targets": _NOTIFY_TARGETS,
      "notify_platform": _STR,
      "notify_chat_id": _STR,
      "notify_user_id": _STR})

@@ -28,9 +28,11 @@ def _wait_for(fn, timeout=10.0, interval=0.1):
 class Recorder:
     def __init__(self):
         self.calls = []
+        self.targets = []
 
-    def __call__(self, text):
+    def __call__(self, text, target=None):
         self.calls.append(text)
+        self.targets.append(target)
         return True
 
 
@@ -93,3 +95,48 @@ def test_live_notification_drill(peers, tmp_path):
     bob.stop_daemon()
     assert notifier.poll_once() == 0
     assert len(recorder.calls) == 2
+
+
+def test_live_multi_target_drill(peers, tmp_path):
+    """Same drill, two targets: the local session AND a Telegram
+    chat. Every message must fire once per target — through the real
+    client's settings, so this also exercises notify_targets
+    persistence on a live account."""
+    from hermes_plugin.notify import target_key
+
+    alice, bob = peers
+    befriend(alice, bob)
+    bob.client.update_settings(notify_targets=[
+        {"type": "local"},
+        {"type": "chat", "platform": "telegram", "chat_id": "4242"},
+    ])
+    recorder = Recorder()
+    notifier = InboxNotifier(
+        lambda: bob.client, recorder,
+        state_path=bob.home / "notify-state-multi.json", poll_secs=10)
+
+    # Baseline with an empty inbox baselines BOTH targets silently.
+    assert notifier.poll_once() == 0
+    assert recorder.calls == []
+
+    # One message: one notification per target.
+    alice.client.send("Bob", "multi-target hello")
+    assert _wait_for(lambda: len(_unread(bob.client)) == 1)
+    assert notifier.poll_once() == 2
+    assert len(recorder.calls) == 2
+    keys = {target_key(t) for t in recorder.targets}
+    assert keys == {"local", "chat:telegram:4242"}
+    assert all("multi-target hello" in c for c in recorder.calls)
+    assert notifier.poll_once() == 0  # no repeats on either target
+    assert len(recorder.calls) == 2
+
+    # A second message fires again — on both targets.
+    alice.client.send("Bob", "multi-target again")
+    assert _wait_for(lambda: len(_unread(bob.client)) == 2)
+    assert notifier.poll_once() == 2
+    assert len(recorder.calls) == 4
+
+    # Read state silences both targets for good.
+    assert len(bob.client.inbox()) == 2
+    assert notifier.poll_once() == 0
+    assert len(recorder.calls) == 4

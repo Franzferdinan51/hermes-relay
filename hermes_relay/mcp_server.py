@@ -149,7 +149,9 @@ TOOLS = [
     _tool("update_settings",
           "Update relay settings (only provided fields change). bind/port "
           "changes take effect on daemon restart; name/addresses/retry "
-          "apply immediately.",
+          "apply immediately. notify_targets picks where inbox arrival "
+          "notifications are delivered (local Hermes session and/or "
+          "messaging chats — every target fires).",
           {"name": {"type": "string"},
            "addresses": {"type": "array", "items": {"type": "string"}},
            "bind": {"type": "string"},
@@ -159,6 +161,25 @@ TOOLS = [
            "discovery_interval_secs": {"type": "integer"},
            "notify": {"type": "string", "enum": ["on", "off"]},
            "notify_poll_secs": {"type": "integer"},
+           "notify_targets": {
+               "type": "array",
+               "description": "where arrival notifications go; every "
+                              "target fires. Each item is "
+                              "{\"type\": \"local\"} (the open Hermes "
+                              "app session) or {\"type\": \"chat\", "
+                              "\"platform\": ..., \"chat_id\": ... "
+                              "(optional — omitted means the "
+                              "platform's Hermes home channel), "
+                              "\"user_id\": ... (optional)}. An empty "
+                              "list resets to the local session only.",
+               "items": {"type": "object",
+                         "properties": {
+                             "type": {"type": "string",
+                                      "enum": ["local", "chat"]},
+                             "platform": {"type": "string"},
+                             "chat_id": {"type": "string"},
+                             "user_id": {"type": "string"}},
+                         "required": ["type"]}},
            "notify_platform": {"type": "string"},
            "notify_chat_id": {"type": "string"},
            "notify_user_id": {"type": "string"}}),
@@ -249,7 +270,8 @@ class RelayMCPServer:
                 notify_poll_secs=args.get("notify_poll_secs"),
                 notify_platform=args.get("notify_platform"),
                 notify_chat_id=args.get("notify_chat_id"),
-                notify_user_id=args.get("notify_user_id"))
+                notify_user_id=args.get("notify_user_id"),
+                notify_targets=args.get("notify_targets"))
         if name == "delete_account":
             if args.get("confirm") is not True:
                 raise RelayError("delete_account requires confirm=true")

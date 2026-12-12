@@ -90,6 +90,9 @@ class SettingsBody(BaseModel):
     bind: Optional[str] = None
     port: Optional[int] = None
     flush_interval_secs: Optional[int] = None
+    notify: Optional[str] = None
+    notify_poll_secs: Optional[int] = None
+    notify_targets: Optional[List[Any]] = None
 
 
 class DeleteBody(BaseModel):
@@ -190,7 +193,10 @@ def read(body: IdBody) -> dict:
 def settings(body: SettingsBody) -> dict:
     return _call(_client().update_settings, name=body.name,
                  addresses=body.addresses, bind=body.bind, port=body.port,
-                 flush_interval_secs=body.flush_interval_secs)
+                 flush_interval_secs=body.flush_interval_secs,
+                 notify=body.notify,
+                 notify_poll_secs=body.notify_poll_secs,
+                 notify_targets=body.notify_targets)
 
 
 @router.get("/export")

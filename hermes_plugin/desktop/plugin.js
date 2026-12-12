@@ -68,6 +68,10 @@ function RelayPage() {
   const [bind, setBind] = useState('')
   const [port, setPort] = useState('')
   const [flush, setFlush] = useState('')
+  const [notifyOn, setNotifyOn] = useState(true)
+  const [notifyLocal, setNotifyLocal] = useState(true)
+  const [notifyTelegram, setNotifyTelegram] = useState(false)
+  const [notifyChatId, setNotifyChatId] = useState('')
   const [threadPeer, setThreadPeer] = useState(null)
   const [threadData, setThreadData] = useState(null)
   const [replyBody, setReplyBody] = useState('')
@@ -94,6 +98,12 @@ function RelayPage() {
       setBind(data.settings.bind || '')
       setPort(String(data.settings.port || ''))
       setFlush(String(data.settings.flush_interval_secs || ''))
+      setNotifyOn((data.settings.notify || 'on') === 'on')
+      const targets = data.settings.notify_targets || [{ type: 'local' }]
+      setNotifyLocal(targets.some(t => t.type === 'local'))
+      const telegram = targets.find(t => t.type === 'chat' && t.platform === 'telegram')
+      setNotifyTelegram(Boolean(telegram))
+      setNotifyChatId((telegram && telegram.chat_id) || '')
     } catch (e) {
       setError(errText(e))
     }
@@ -465,18 +475,69 @@ function RelayPage() {
             jsx('input', { className: inputCls, value: port, onChange: e => setPort(e.target.value) }),
             jsx('label', { children: 'Store-and-forward retry interval (seconds)' }),
             jsx('input', { className: inputCls, value: flush, onChange: e => setFlush(e.target.value) }),
+            jsx('div', { className: sectionTitleCls, children: 'Notify me via' }),
+            jsxs('label', {
+              className: 'flex items-center gap-2',
+              children: [
+                jsx('input', {
+                  type: 'checkbox', checked: notifyOn,
+                  onChange: e => setNotifyOn(e.target.checked)
+                }),
+                'Arrival notifications — Hermes tells me when a relay message lands'
+              ]
+            }),
+            jsxs('label', {
+              className: 'flex items-center gap-2',
+              children: [
+                jsx('input', {
+                  type: 'checkbox', checked: notifyLocal,
+                  onChange: e => setNotifyLocal(e.target.checked)
+                }),
+                'Hermes app session (desktop / mobile)'
+              ]
+            }),
+            jsxs('label', {
+              className: 'flex items-center gap-2',
+              children: [
+                jsx('input', {
+                  type: 'checkbox', checked: notifyTelegram,
+                  onChange: e => setNotifyTelegram(e.target.checked)
+                }),
+                'Telegram (my DM with my agent)'
+              ]
+            }),
+            notifyTelegram
+              ? jsx('input', {
+                  className: inputCls, value: notifyChatId,
+                  onChange: e => setNotifyChatId(e.target.value),
+                  placeholder: 'Telegram chat id (optional — blank uses your Hermes home channel)'
+                })
+              : null,
+            jsx('div', {
+              className: 'text-(--ui-text-tertiary)',
+              children: 'Every ticked target gets the ping. Needs allow_gateway_injection: true for hermes-relay in your Hermes profile config.'
+            }),
             jsx('button', {
               type: 'button', className: btnCls,
               onClick: () =>
-                act(() =>
-                  post('/settings', {
+                act(() => {
+                  const targets = []
+                  if (notifyLocal) targets.push({ type: 'local' })
+                  if (notifyTelegram) {
+                    const t = { type: 'chat', platform: 'telegram' }
+                    if (notifyChatId.trim()) t.chat_id = notifyChatId.trim()
+                    targets.push(t)
+                  }
+                  return post('/settings', {
                     name,
                     addresses: addresses.split('\n').map(s => s.trim()).filter(Boolean),
                     bind,
                     port: parseInt(port, 10) || undefined,
-                    flush_interval_secs: parseInt(flush, 10) || undefined
+                    flush_interval_secs: parseInt(flush, 10) || undefined,
+                    notify: notifyOn ? 'on' : 'off',
+                    notify_targets: targets
                   })
-                ),
+                }),
               children: 'Save settings'
             }),
             jsx('div', { className: 'text-(--ui-text-tertiary)', children: 'Bind/port changes need a daemon restart (hermes-relay daemon stop && hermes-relay daemon start).' }),

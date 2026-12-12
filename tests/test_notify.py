@@ -40,12 +40,18 @@ class FakeClient:
 
 
 class Injector:
+    """Stands in for the per-target host injection: inject(text,
+    target) -> bool. Records texts in .calls and the target of each
+    call in .targets."""
+
     def __init__(self, results=()):
         self.calls = []
+        self.targets = []
         self._results = list(results)
 
-    def __call__(self, text):
+    def __call__(self, text, target=None):
         self.calls.append(text)
+        self.targets.append(target)
         if self._results:
             result = self._results.pop(0)
             if isinstance(result, Exception):
