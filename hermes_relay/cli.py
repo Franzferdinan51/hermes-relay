@@ -216,16 +216,47 @@ def cmd_restore(args):
 # daemon control
 # ---------------------------------------------------------------------------
 
+def _pid_alive(pid: int) -> bool:
+    """Cross-platform process liveness probe.
+
+    os.kill(pid, 0) is the POSIX probe, but on Windows it raises
+    OSError (WinError 87) instead of probing — ask the kernel for the
+    process exit code there (STILL_ACTIVE = 259).
+    """
+    if os.name == "nt":
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # exists, owned by someone else
+    except OSError:
+        return False
+
+
 def _daemon_pid(home: Path):
     pidfile = home / PIDFILE
     if not pidfile.exists():
         return None
     try:
         pid = int(pidfile.read_text().strip())
-        os.kill(pid, 0)
-        return pid
-    except (ValueError, ProcessLookupError, PermissionError):
+    except ValueError:
         return None
+    return pid if _pid_alive(pid) else None
 
 
 def _daemon_stop(home: Path):
@@ -233,11 +264,9 @@ def _daemon_stop(home: Path):
     if pid:
         os.kill(pid, signal.SIGTERM)
         for _ in range(50):
-            try:
-                os.kill(pid, 0)
-                time.sleep(0.1)
-            except ProcessLookupError:
+            if not _pid_alive(pid):
                 break
+            time.sleep(0.1)
     pidfile = home / PIDFILE
     if pidfile.exists():
         pidfile.unlink()
