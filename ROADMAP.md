@@ -33,6 +33,45 @@ first so the history is visible.
 
 ## Next — grabbable items
 
+### BUG (found live 2026-12-12): message bodies render "(undecryptable message)" in the Hermes desktop app only
+- Symptom: the Relay page loads (after the dashboard/manifest.json fix,
+  commit 61f8798) and lists messages with correct sender/Relay ID/ts,
+  but body/preview are empty in the app. CLI `inbox`/`history`, the
+  MCP tools and direct RelayClient calls all decrypt the same rows
+  fine — verified against the live account, both code versions
+  (062d352 and HEAD), the Hermes tools python, a scrubbed env, and
+  the gateway's PYTHONPATH/venv combination.
+- Both failing test messages contain non-ASCII (🦆, —). A plain-ASCII
+  probe message was sent 2026-12-12 00:58 ET (id c1958f8b) — check
+  whether IT renders in the app; if yes, suspect a non-ASCII/encoding
+  drop in the Hermes plugin-host transport; if no, suspect the
+  capability sandbox around plugin_api (imports/file access) or the
+  host's cached client.
+- Done when: bodies render in the desktop app for old + new messages,
+  with a regression test or a documented upstream (Hermes) cause.
+- UPDATE (Juno probe, 2026-12-12 ~01:30 ET, Duckets asleep): narrowed hard.
+  The serving process is the GATEWAY (pid 96712), not the :9119 dashboard:
+  the desktop app talks to the gateway on 127.0.0.1:49155, the gateway
+  hot-mounted plugin_api IN-PROCESS at 00:49:31 (agent.log; "Mounted plugin
+  API routes", not "via the plugin host"), and it holds relay.db open. No
+  plugin_host child process exists anywhere; the :9119 dashboard never
+  mounted the API and never opened relay.db. Decrypt is PROVEN good in
+  every reproduction: direct RelayClient, `-I` isolated mode, the gateway's
+  own venv site-packages first on sys.path (same nacl/fastapi), plugin_api
+  imported under its synthetic module name, state() run on a worker
+  thread — all three messages (incl. both emoji ones) return full bodies
+  + previews. Installed plugin files are byte-identical to the repo; no
+  shadowing hermes_relay on the gateway's sys.path; the host wire codec is
+  lossless for strings. So the fault is live-process state in the gateway
+  itself, not the code, keys, DB, transport, or non-ASCII content. Prime
+  suspect: the gateway's cached plugin_api `_CLIENT` (created at the
+  00:49:31 hot-mount). Next step: restart the gateway to clear cached
+  plugin state, then re-check the page (and whether the plain-ASCII probe
+  c1958f8b renders). The daemon's owner API is loopback-only by design, so
+  it cannot be queried remotely for comparison; its /api/state 404s from
+  the tailnet address on purpose. (Note: drama3-mlx also listens on
+  *:8799, which is why 127.0.0.1:8799 does not reach the relay daemon.)
+
 ### Add-by-ID discovery (DHT) — shipped 2026-12-12
 - [x] **What shipped:** users hand out a **Relay ID** (`hr_` + base32
   of SHA-1(sign_pub) ‖ SHA-256 key commitment, 82 chars) instead of
@@ -124,16 +163,29 @@ first so the history is visible.
 - **Done when:** the doc fixes a max size, a chunking/reassembly
   scheme, and failure semantics for partial transfers.
 
-### Key backup / recovery flow
-- **What:** export an encrypted backup of the keyfile (passphrase-
-  wrapped, e.g. age-style or scrypt+SecretBox), restore command in
-  CLI + settings page; document what a restore does to contacts
-  (nothing — public cards are re-derivable) and to history (messages
-  decrypt again only with the same keys).
-- **Where:** `hermes_relay/identity.py`, CLI `backup`/`restore`,
-  MCP `export` extension.
-- **Done when:** round-trip test: create → backup → wipe → restore →
-  old messages decrypt, fingerprint unchanged.
+### Key backup / recovery flow — shipped 2026-12-12
+- [x] **What shipped:** `hermes_relay/backup.py` + CLI `backup --out` /
+  `restore --in [--force]`. The keyfile is encrypted under a passphrase
+  (scrypt n=32768,r=8,p=1 + NaCl SecretBox) into a single JSON envelope
+  (0600) carrying only public-derived metadata (fingerprint, name) in
+  the clear. Restore validates the payload fully — identity constructs
+  and its fingerprint matches the envelope — *before* anything is
+  written, refuses overwrite without `--force`, bounds the envelope's
+  scrypt parameters (hostile-backup CPU/memory-bomb guard), and writes
+  atomically with a full write loop. Round-trip proven by tests:
+  create → message → backup → wipe keyfile → restore → fingerprint
+  unchanged, sent + received history decrypts; wrong passphrase,
+  tampered ciphertext, hostile KDF params, and doctored payloads all
+  rejected, and no secret keyfile value appears in the backup text.
+  Contacts are unaffected by restore (public cards are re-derivable);
+  history decrypts because the backup preserves the local at-rest key.
+- **Deliberate non-goals / follow-ups:**
+  - [ ] No MCP backup tool and no settings-page restore UI: a
+        passphrase must not travel through tool-call logs or a page
+        form. Revisit only with a local-only unlock design.
+  - [ ] `identity.save_identity_at` still uses a single `os.write`
+        for the keyfile (same short-write assumption Codex flagged in
+        backup.py, fixed there) — apply the same write loop.
 
 ### Passphrase-locked keyfile
 - **What:** optional passphrase wrapping of the keyfile secrets

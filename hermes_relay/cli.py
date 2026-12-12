@@ -6,6 +6,7 @@ One core (RelayClient), three shells — this is shell #1.
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import os
 import signal
@@ -15,6 +16,7 @@ import time
 import urllib.request
 from pathlib import Path
 
+from .backup import create_backup, inspect_backup, restore_backup
 from .client import RelayClient, RelayError
 from .identity import PIDFILE, data_home, load_keyfile_at, update_keyfile
 
@@ -144,6 +146,69 @@ def cmd_delete_account(args):
     client = RelayClient(home)
     client.delete_account()
     print("account deleted — keys, contacts and messages wiped")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# backup / restore
+# ---------------------------------------------------------------------------
+
+_BACKUP_PASSPHRASE_ENV = "HERMES_RELAY_BACKUP_PASSPHRASE"
+
+
+def _backup_passphrase(confirm: bool = False) -> str:
+    """Passphrase from $HERMES_RELAY_BACKUP_PASSPHRASE, else a getpass
+    prompt (with a confirmation prompt when *confirm* is true)."""
+    env = os.environ.get(_BACKUP_PASSPHRASE_ENV)
+    if env:
+        return env
+    passphrase = getpass.getpass("backup passphrase: ")
+    if confirm:
+        again = getpass.getpass("confirm backup passphrase: ")
+        if passphrase != again:
+            raise RelayError("passphrases do not match")
+    return passphrase
+
+
+def cmd_backup(args):
+    home = _home(args)
+    passphrase = _backup_passphrase(confirm=True)
+    try:
+        text = create_backup(home, passphrase)
+    except (ValueError, FileNotFoundError) as exc:
+        raise RelayError(str(exc)) from exc
+    out = Path(args.out)
+    fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, text.encode("utf-8"))
+    finally:
+        os.close(fd)
+    os.chmod(out, 0o600)
+    fingerprint = inspect_backup(text)["fingerprint"]
+    if args.json:
+        _print({"out": str(out), "fingerprint": fingerprint}, True)
+    else:
+        print(f"backup written to {out}  {fingerprint}")
+    return 0
+
+
+def cmd_restore(args):
+    passphrase = _backup_passphrase()
+    try:
+        backup_text = Path(args.in_file).read_text(encoding="utf-8")
+    except FileNotFoundError as exc:
+        raise RelayError(str(exc)) from exc
+    try:
+        result = restore_backup(_home(args), backup_text, passphrase,
+                                force=args.force)
+    except (ValueError, FileExistsError) as exc:
+        raise RelayError(str(exc)) from exc
+    if args.json:
+        _print(result, True)
+    else:
+        print(f"restored: {result['name']}  {result['fingerprint']}")
+        print("note: contacts and message history in the database are "
+              "unaffected — restore only replaces the account keys")
     return 0
 
 
@@ -497,6 +562,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--contact")
     p.add_argument("--out")
     p.set_defaults(fn=cmd_export)
+
+    p = sub.add_parser("backup", help="write a passphrase-encrypted "
+                                      "backup of the account keys")
+    p.add_argument("--out", required=True, help="backup file to write")
+    p.set_defaults(fn=cmd_backup)
+
+    p = sub.add_parser("restore", help="restore account keys from a "
+                                       "passphrase-encrypted backup")
+    p.add_argument("--in", dest="in_file", required=True,
+                   help="backup file to read")
+    p.add_argument("--force", action="store_true",
+                   help="overwrite an existing account's keys")
+    p.set_defaults(fn=cmd_restore)
 
     p = sub.add_parser("delete-account", help="wipe keys, contacts, messages")
     p.add_argument("--yes", action="store_true", help="skip confirmation")

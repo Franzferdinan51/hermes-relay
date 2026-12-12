@@ -171,6 +171,7 @@ contacts block|unblock · blocked           blocking (see Security)
 requests list|accept|decline|block         pending contact requests
 send · inbox · history                     messaging
 export [--format json|text]                export chats + account info
+backup --out FILE · restore --in FILE      passphrase-encrypted key backup
 delete-account                             wipe keys + data (asks first)
 ```
 
@@ -259,6 +260,20 @@ environment (`pip install hermes-relay` there), then enable it
 - Blocking is **local-only and never notified** to the other side.
 - **Unblock does not restore the contact.** After unblocking, a fresh
   invite/accept round is required before messages flow again.
+
+### Key backup
+
+`hermes-relay backup --out FILE` writes a passphrase-encrypted backup
+of your keyfile (scrypt KDF + SecretBox; the file is mode 0600). Anyone
+with the file **and** the passphrase owns the account — store it like a
+key. `hermes-relay restore --in FILE` on a machine with your `relay.db`
+brings the account back whole: same fingerprint, contacts unaffected
+(they hold public cards, re-derivable from your keys), and your history
+decrypts again because the backup preserves the local at-rest key.
+Restore refuses to overwrite an existing account unless you pass
+`--force`, and a backup whose payload doesn't match its fingerprint is
+rejected before anything is written. There is deliberately no MCP
+backup tool: a passphrase should never travel through tool-call logs.
 
 ### What's NOT protected (honest threat model)
 
