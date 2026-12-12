@@ -72,6 +72,11 @@ CREATE TABLE IF NOT EXISTS pending_accepts (
     address    TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS pending_requests (
+    sign_pub   TEXT PRIMARY KEY,
+    request    TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS pending_lookups (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     kind       TEXT NOT NULL,           -- 'relay_id' | 'address'
@@ -367,6 +372,30 @@ class Store:
     def clear_pending_accept(self, sign_pub: str):
         self.conn.execute(
             "DELETE FROM pending_accepts WHERE sign_pub=?", (sign_pub,))
+        self.conn.commit()
+
+    def add_pending_request(self, sign_pub: str, request_dict: dict):
+        # build_contact_request encrypts the intro to the peer before
+        # placing it in this signed wire object, so the stored request is
+        # ciphertext-safe (the intro is not plaintext at rest).
+        self.conn.execute(
+            "INSERT OR REPLACE INTO pending_requests(sign_pub, request,"
+            " created_at) VALUES (?,?,?)",
+            (sign_pub, json.dumps(request_dict), time.time()))
+        self.conn.commit()
+
+    def list_pending_requests(self):
+        out = []
+        for row in self.conn.execute(
+                "SELECT * FROM pending_requests ORDER BY created_at"):
+            item = dict(row)
+            item["request"] = json.loads(item["request"])
+            out.append(item)
+        return out
+
+    def clear_pending_request(self, sign_pub: str):
+        self.conn.execute(
+            "DELETE FROM pending_requests WHERE sign_pub=?", (sign_pub,))
         self.conn.commit()
 
     # ------------------------------------------------------------------

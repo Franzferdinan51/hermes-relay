@@ -336,6 +336,19 @@ class RelayDaemon:
             status, _ = send_first(addresses, "/v1/contact-accept", accept)
             if status is not None:
                 self.store.clear_pending_accept(pending["sign_pub"])
+        # Contact requests are persisted as their original signed wire
+        # objects, including any intro ciphertext, and retried until the
+        # peer endpoint returns an HTTP response.
+        for pending in self.store.list_pending_requests():
+            contact = self.store.get_contact(pending["sign_pub"])
+            if not contact or contact["status"] != "pending_out":
+                self.store.clear_pending_request(pending["sign_pub"])
+                continue
+            status, _ = send_first(
+                delivery_addresses(contact), "/v1/contact-request",
+                pending["request"])
+            if status is not None:
+                self.store.clear_pending_request(pending["sign_pub"])
         delivered = 0
         for msg in self.store.queued_outbox():
             contact = self.store.get_contact(msg["peer"])

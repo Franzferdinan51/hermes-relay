@@ -434,6 +434,7 @@ class RelayClient:
         existing = self.store.get_contact(sign_pub)
         if existing and existing["status"] == "accepted":
             return {**existing, "request_sent": False,
+                    "request_queued": False,
                     "note": "already contacts"}
         self.store.upsert_contact(
             sign_pub=sign_pub, box_pub=card["box_pub"],
@@ -442,18 +443,25 @@ class RelayClient:
             name=card.get("name", ""), addresses=card_addresses(card),
             status="pending_out")
         sent = False
+        queued = False
         targets = card_addresses(card)
         if targets:
             request = build_contact_request(
                 self.identity, self.my_addresses, card, intro)
             status, _ = send_first(targets, "/v1/contact-request", request)
             sent = status is not None
+            if sent:
+                self.store.clear_pending_request(sign_pub)
+            else:
+                self.store.add_pending_request(sign_pub, request)
+                queued = True
         contact = self.store.get_contact(sign_pub)
         try:
             peer_relay_id = card_relay_id(card)
         except Exception:
             peer_relay_id = None
-        return {**contact, "request_sent": sent, "via": via,
+        return {**contact, "request_sent": sent,
+                "request_queued": queued, "via": via,
                 "relay_id": peer_relay_id,
                 "fingerprint": fingerprint_of(
                     sign_pub, card["box_pub"], card.get("mlkem_pub", ""),
@@ -467,7 +475,13 @@ class RelayClient:
             self.identity, self.my_addresses, contact, None)
         status, _ = send_first(delivery_addresses(contact),
                                "/v1/contact-request", request)
-        return {**contact, "request_sent": status is not None}
+        queued = status is None
+        if queued:
+            self.store.add_pending_request(contact["sign_pub"], request)
+        else:
+            self.store.clear_pending_request(contact["sign_pub"])
+        return {**contact, "request_sent": status is not None,
+                "request_queued": queued}
 
     # -- pending-in requests ---------------------------------------------
     def list_requests(self):

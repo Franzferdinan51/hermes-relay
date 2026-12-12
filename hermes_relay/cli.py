@@ -393,7 +393,9 @@ def cmd_contacts(args):
             print(f"queued: {result.get('note') or 'will retry'}")
             return 0
         state = "request sent" if result["request_sent"] else \
-            "request recorded (peer offline — resend later)"
+            ("request queued — daemon will retry delivery"
+             if result.get("request_queued") else
+             "request recorded (peer offline — resend later)")
         print(f"{result.get('note') or state}: "
               f"{result.get('name') or result.get('fingerprint') or result.get('relay_id')} "
               f"[{result['status']}]")
