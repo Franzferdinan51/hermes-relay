@@ -231,14 +231,18 @@ first so the history is visible.
 - **Done when:** vectors are in CI and the checklist in PROTOCOL.md is
   verified item by item.
 
-### Group messaging — design doc first
-- **What:** design only: membership = mutual-add with every member?
-  Sender-keys vs. pairwise fan-out at relay scale (small groups);
-  how receipts, blocking, and address selection compose. Decide and
-  write `docs/GROUPS.md` with wire changes sketched.
-- **Done when:** the design doc answers membership changes, a blocked
-  member's visibility, and history/export semantics. No code in this
-  item.
+### Group messaging — shipped 2026-12-12 (dev branch)
+- [x] Design written (`docs/GROUPS.md`): **pairwise fan-out** — one
+  ordinary encrypted copy per member, the group block
+  (`{id, name, members}`) riding inside the signed payload
+  (PROTOCOL §5.3). Roster fixed at creation in v1; blocking stays
+  per-member ingress drop; receipts per copy; old peers ignore the
+  field and show the text as 1:1. Implemented across client, CLI
+  (`group-create`/`groups`/`group-send`/`group-history`), MCP +
+  plugin tools, the desktop page (group threads + create form),
+  with e2e tests. Multi-send (same text, several 1:1 contacts)
+  shipped alongside it. A shared group key / membership changes
+  are the v2 conversation.
 
 ### Attachment support — shipped 2026-12-12
 - [x] **What shipped:** streamed hybrid-encrypted blobs (1 MiB

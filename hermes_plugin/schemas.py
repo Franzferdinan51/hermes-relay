@@ -155,6 +155,47 @@ MARK_READ = _schema(
     {"ids": {"type": "array", "items": _STR}, "contact": _STR,
      "all": {"type": "boolean"}})
 
+SEND_MESSAGE_MULTI = _schema(
+    "relay_send_message_multi",
+    "Send the SAME message to several of the user's accepted "
+    "hermes-relay contacts at once. Each recipient gets their own "
+    "1:1 copy — this is not a group chat (use relay_create_group for "
+    "a shared thread). One recipient failing never blocks the "
+    "others; the result lists sent and failed separately.",
+    {"contacts": {"type": "array", "items": _STR}, "message": _STR,
+     "attachments": {"type": "array", "items": _STR}},
+    ["contacts", "message"])
+
+CREATE_GROUP = _schema(
+    "relay_create_group",
+    "Create a hermes-relay group chat with at least two accepted "
+    "contacts. Group messages fan out as ordinary encrypted copies "
+    "to every member and are filed under one shared group thread on "
+    "each side. The roster is fixed at creation in v1.",
+    {"name": _STR,
+     "members": {"type": "array", "items": _STR}},
+    ["name", "members"])
+
+LIST_GROUPS = _schema(
+    "relay_list_groups",
+    "List the user's hermes-relay group chats with their members.",
+    {})
+
+SEND_GROUP = _schema(
+    "relay_send_group",
+    "Send a message to a hermes-relay group chat (addressed by "
+    "group name or id). Every member receives their own encrypted "
+    "copy, filed under the group thread.",
+    {"group": _STR, "message": _STR,
+     "attachments": {"type": "array", "items": _STR}},
+    ["group", "message"])
+
+GROUP_HISTORY = _schema(
+    "relay_group_history",
+    "Read a hermes-relay group chat's history (by group name or "
+    "id), chronological, with sender names.",
+    {"group": _STR, "limit": {"type": "integer"}}, ["group"])
+
 HISTORY = _schema(
     "relay_history",
     "Message history with one contact (or all contacts if omitted).",
@@ -220,6 +261,7 @@ ALL = [
     SET_PREFERRED_ADDRESS, SET_INVITE_ADDRESSES, RENAME_CONTACT,
     REMOVE_CONTACT, BLOCK_CONTACT, UNBLOCK_CONTACT, CONTACT_REQUESTS,
     ACCEPT_REQUEST, DECLINE_REQUEST, SEND_MESSAGE, INBOX,
-    DOWNLOAD_ATTACHMENT, MARK_READ,
+    DOWNLOAD_ATTACHMENT, MARK_READ, SEND_MESSAGE_MULTI, CREATE_GROUP,
+    LIST_GROUPS, SEND_GROUP, GROUP_HISTORY,
     HISTORY, EXPORT_CHAT, GET_SETTINGS, UPDATE_SETTINGS,
 ]

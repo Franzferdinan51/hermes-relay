@@ -163,7 +163,8 @@ def verify_contact_accept(acc: dict) -> bool:
 def build_message_envelope(identity: Identity, peer_card: dict,
                            body: str, msg_id: str | None = None,
                            ts: float | None = None,
-                           attachments: list | None = None
+                           attachments: list | None = None,
+                           group: dict | None = None
                            ) -> tuple[dict, dict]:
     """Returns (envelope_to_send, inner_payload).
 
@@ -172,7 +173,12 @@ def build_message_envelope(identity: Identity, peer_card: dict,
     ct_size, key}. They ride INSIDE the signed, encrypted payload —
     so the metadata (including the plaintext SHA-256) is as
     tamper-evident as the body, and a peer that predates attachments
-    simply ignores the field and shows the text (§10)."""
+    simply ignores the field and shows the text (§10).
+
+    *group* is the group fan-out block (docs/GROUPS.md): {id, name,
+    members} where members is the full roster of sign_pubs including
+    the sender. It rides inside the payload the same way — a peer
+    that predates groups ignores it and shows a plain 1:1 message."""
     inner = {
         "id": msg_id or uuid.uuid4().hex,
         "ts": ts if ts is not None else time.time(),
@@ -181,6 +187,8 @@ def build_message_envelope(identity: Identity, peer_card: dict,
     }
     if attachments:
         inner["attachments"] = attachments
+    if group:
+        inner["group"] = group
     packet = {"payload": inner}
     packet.update(identity.sign_dual(inner))
     envelope = {

@@ -139,6 +139,41 @@ TOOLS = [
            "attachments": {"type": "array",
                            "items": {"type": "string"}}},
           ["contact", "message"]),
+    _tool("send_message_multi",
+          "Send the SAME message to several accepted contacts at once "
+          "(each gets their own 1:1 copy — this is not a group chat). "
+          "One recipient failing never blocks the others; the result "
+          "lists sent and failed separately.",
+          {"contacts": {"type": "array", "items": {"type": "string"}},
+           "message": {"type": "string"},
+           "attachments": {"type": "array",
+                           "items": {"type": "string"}}},
+          ["contacts", "message"]),
+    _tool("create_group",
+          "Create a group chat with at least two accepted contacts. "
+          "Group messages fan out as ordinary encrypted copies to "
+          "every member, filed under one shared group thread on each "
+          "side. The roster is fixed at creation in v1.",
+          {"name": {"type": "string"},
+           "members": {"type": "array", "items": {"type": "string"}}},
+          ["name", "members"]),
+    _tool("list_groups",
+          "List the user's group chats with their members.",
+          {}),
+    _tool("send_group",
+          "Send a message to a group chat (by group name or id). "
+          "Every member receives their own encrypted copy.",
+          {"group": {"type": "string"},
+           "message": {"type": "string"},
+           "attachments": {"type": "array",
+                           "items": {"type": "string"}}},
+          ["group", "message"]),
+    _tool("group_history",
+          "Read a group chat's history (by group name or id), "
+          "chronological, with sender names.",
+          {"group": {"type": "string"},
+           "limit": {"type": "integer"}},
+          ["group"]),
     _tool("inbox",
           "Read unread incoming messages (marks them read).",
           {"limit": {"type": "integer"}}),
@@ -387,6 +422,19 @@ class RelayMCPServer:
         if name == "send_message":
             return c.send(args["contact"], args["message"],
                           attachments=args.get("attachments"))
+        if name == "send_message_multi":
+            return c.send_multi(args["contacts"], args["message"],
+                                attachments=args.get("attachments"))
+        if name == "create_group":
+            return c.create_group(args["name"], args["members"])
+        if name == "list_groups":
+            return {"groups": c.list_groups()}
+        if name == "send_group":
+            return c.send_group(args["group"], args["message"],
+                                attachments=args.get("attachments"))
+        if name == "group_history":
+            return c.group_thread(args["group"],
+                                  limit=int(args.get("limit", 200)))
         if name == "inbox":
             return {"messages": c.inbox(limit=int(args.get("limit", 50)))}
         if name in ("relay_download_attachment", "download_attachment"):

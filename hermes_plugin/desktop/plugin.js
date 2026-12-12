@@ -150,17 +150,35 @@ function errText(error) {
 }
 
 const inputCls =
-  'w-full rounded-md border border-(--ui-stroke-secondary) bg-transparent px-2 py-1.5 text-sm text-foreground'
+  'w-full rounded-xl border border-(--ui-stroke-secondary) bg-white/5 px-3 py-2 text-sm text-foreground shadow-inner placeholder:text-(--ui-text-tertiary) focus:border-(--ui-text-tertiary) focus:outline-none'
 const btnCls =
-  'inline-flex items-center gap-1 rounded-md border border-(--ui-stroke-secondary) px-2.5 py-1 text-xs hover:bg-(--chrome-action-hover)'
+  'inline-flex items-center gap-1 rounded-full border border-(--ui-stroke-secondary) px-3 py-1 text-xs transition hover:bg-(--chrome-action-hover)'
 const sectionTitleCls = 'text-xs font-semibold uppercase tracking-wide text-(--ui-text-tertiary)'
 const fieldCls =
-  'w-full rounded-lg border border-(--ui-stroke-secondary) bg-transparent px-3 py-2 text-sm text-foreground focus:border-(--ui-text-tertiary) focus:outline-none'
-const cardCls = 'flex flex-col gap-2.5 rounded-xl border border-(--ui-stroke-secondary) p-3.5'
+  'w-full rounded-2xl border border-(--ui-stroke-secondary) bg-white/5 px-3.5 py-2.5 text-sm text-foreground shadow-inner placeholder:text-(--ui-text-tertiary) focus:border-(--ui-text-tertiary) focus:outline-none'
+const cardCls = 'flex flex-col gap-2.5 rounded-2xl border border-(--ui-stroke-secondary) bg-white/[0.02] p-4 shadow-sm'
 const fieldLabelCls = 'text-xs font-medium text-(--ui-text-secondary)'
 const primaryBtnCls =
-  'inline-flex items-center gap-1 rounded-md bg-foreground px-3.5 py-1.5 text-xs font-medium text-background hover:opacity-90'
+  'inline-flex items-center gap-1 rounded-full bg-foreground px-4 py-1.5 text-xs font-medium text-background transition hover:opacity-90'
 const idLineCls = 'font-mono text-[11px] text-(--ui-text-tertiary)'
+// Chat surfaces: a soft panel for the message list, and bubbles —
+// incoming neutral-left, outgoing tinted-right — instead of the old
+// full-width hairline boxes (hard on the eyes, no sense of who said
+// what at a glance).
+const threadPanelCls =
+  'flex flex-col gap-2.5 rounded-2xl border border-(--ui-stroke-secondary) bg-white/[0.02] p-3.5 shadow-sm'
+const bubbleInCls =
+  'max-w-[85%] self-start rounded-2xl rounded-bl-md bg-white/[0.07] px-3.5 py-2.5 shadow-sm'
+const bubbleOutCls =
+  'max-w-[85%] self-end rounded-2xl rounded-br-md bg-foreground/10 px-3.5 py-2.5 shadow-sm'
+const bubbleMetaCls =
+  'mb-1 flex items-baseline gap-2 text-[11px] text-(--ui-text-tertiary)'
+const convRowCls =
+  'cursor-pointer rounded-2xl border border-transparent px-3.5 py-3 transition hover:bg-white/5'
+const chipCls =
+  'cursor-pointer rounded-full border border-(--ui-stroke-secondary) px-2.5 py-1 text-[11px] transition hover:bg-(--chrome-action-hover)'
+const chipOnCls =
+  'cursor-pointer rounded-full border border-foreground bg-foreground px-2.5 py-1 text-[11px] font-medium text-background transition'
 
 function RelayPage() {
   const [tab, setTab] = useState('inbox')
@@ -182,6 +200,14 @@ function RelayPage() {
   const [notifyChatId, setNotifyChatId] = useState('')
   const [threadPeer, setThreadPeer] = useState(null)
   const [threadData, setThreadData] = useState(null)
+  const [threadGroup, setThreadGroup] = useState(null)
+  const [groupData, setGroupData] = useState(null)
+  const [groupReplyBody, setGroupReplyBody] = useState('')
+  const [groupReplyStaged, setGroupReplyStaged] = useState([])
+  const [extraTos, setExtraTos] = useState([])
+  const [showGroupForm, setShowGroupForm] = useState(false)
+  const [groupName, setGroupName] = useState('')
+  const [groupMembers, setGroupMembers] = useState([])
   const [replyBody, setReplyBody] = useState('')
   const [staged, setStaged] = useState([])
   const [replyStaged, setReplyStaged] = useState([])
@@ -236,12 +262,46 @@ function RelayPage() {
       const data = await rest(`/thread/${encodeURIComponent(peer)}`)
       setThreadData(data)
       setThreadPeer(peer)
+      setThreadGroup(null)
+      setGroupData(null)
       await post('/thread/read', { target: peer })
       await load()
     } catch (e) {
       setError(errText(e))
     }
   }
+
+  const openGroup = async groupId => {
+    try {
+      const data = await rest(`/group/${encodeURIComponent(groupId)}`)
+      setGroupData(data)
+      setThreadGroup(groupId)
+      setThreadPeer(null)
+      setThreadData(null)
+      await post('/group/read', { group_id: groupId })
+      await load()
+    } catch (e) {
+      setError(errText(e))
+    }
+  }
+
+  const togglePick = (list, setList, value) =>
+    setList(prev => prev.includes(value)
+      ? prev.filter(v => v !== value)
+      : [...prev, value])
+
+  const contactChips = (picked, setPicked) =>
+    jsx('div', {
+      className: 'flex flex-wrap gap-1.5',
+      children: (state.contacts || []).map(c =>
+        jsx('button', {
+          type: 'button',
+          className: picked.includes(c.display) ? chipOnCls : chipCls,
+          onClick: () => togglePick(picked, setPicked, c.display),
+          children: c.display
+        }, c.sign_pub)
+      )
+    })
 
   const load = useCallback(async () => {
     try {
@@ -362,34 +422,36 @@ function RelayPage() {
               ]
             }),
             threadData.messages.length
-              ? threadData.messages.map(m =>
-                  jsxs('div', {
-                    className: 'rounded-md border border-(--ui-stroke-secondary) p-2',
-                    children: [
-                      jsxs('div', {
-                        className: 'flex justify-between',
-                        children: [
-                          jsx('span', {
-                            className: 'font-medium',
-                            children: m.direction === 'in' ? m.peer_name : 'You'
-                          }),
-                          jsx('span', {
-                            className: 'text-(--ui-text-tertiary)',
-                            children: new Date(m.ts * 1000).toLocaleString()
-                          })
-                        ]
-                      }),
-                      jsx('div', { children: renderRich(m.body) }),
-                      (m.attachments || []).length
-                        ? jsx('div', {
-                            className: 'flex flex-col gap-1.5 pt-1',
-                            children: m.attachments.map(a =>
-                              jsx(AttachmentView, { message: m, att: a }, a.id || a.name))
-                          })
-                        : null
-                    ]
-                  }, m.id)
-                )
+              ? jsx('div', {
+                  className: threadPanelCls,
+                  children: threadData.messages.map(m =>
+                    jsxs('div', {
+                      className: m.direction === 'in' ? bubbleInCls : bubbleOutCls,
+                      children: [
+                        jsxs('div', {
+                          className: bubbleMetaCls,
+                          children: [
+                            jsx('span', {
+                              className: 'font-medium text-(--ui-text-secondary)',
+                              children: m.direction === 'in' ? m.peer_name : 'You'
+                            }),
+                            jsx('span', {
+                              children: new Date(m.ts * 1000).toLocaleString()
+                            })
+                          ]
+                        }),
+                        jsx('div', { children: renderRich(m.body) }),
+                        (m.attachments || []).length
+                          ? jsx('div', {
+                              className: 'flex flex-col gap-1.5 pt-1',
+                              children: m.attachments.map(a =>
+                                jsx(AttachmentView, { message: m, att: a }, a.id || a.name))
+                            })
+                          : null
+                      ]
+                    }, m.id)
+                  )
+                })
               : jsx('div', { className: 'text-(--ui-text-tertiary)', children: 'No messages yet.' }),
             jsx('textarea', {
               className: fieldCls, rows: 3, placeholder: 'reply (end-to-end encrypted)',
@@ -437,14 +499,166 @@ function RelayPage() {
           ]
         }),
 
-      tab === 'inbox' && !threadPeer &&
+      tab === 'inbox' && threadGroup && groupData &&
         jsxs('div', {
           className: 'flex flex-col gap-2',
           children: [
+            jsxs('div', {
+              className: 'flex items-center gap-2',
+              children: [
+                jsx('button', {
+                  type: 'button', className: btnCls,
+                  onClick: () => { setThreadGroup(null); setGroupData(null) },
+                  children: '← Inbox'
+                }),
+                jsx('span', {
+                  className: 'font-medium',
+                  children: `👥 ${groupData.group.name}`
+                }),
+                jsx('span', {
+                  className: 'truncate text-(--ui-text-tertiary)',
+                  children: groupData.group.members.map(m => m.name).join(', ')
+                })
+              ]
+            }),
+            groupData.messages.length
+              ? jsx('div', {
+                  className: threadPanelCls,
+                  children: groupData.messages.map(m =>
+                    jsxs('div', {
+                      className: m.direction === 'in' ? bubbleInCls : bubbleOutCls,
+                      children: [
+                        jsxs('div', {
+                          className: bubbleMetaCls,
+                          children: [
+                            jsx('span', {
+                              className: 'font-medium text-(--ui-text-secondary)',
+                              children: m.direction === 'in' ? m.peer_name : 'You'
+                            }),
+                            jsx('span', {
+                              children: new Date(m.ts * 1000).toLocaleString()
+                            })
+                          ]
+                        }),
+                        jsx('div', { children: renderRich(m.body) }),
+                        (m.attachments || []).length
+                          ? jsx('div', {
+                              className: 'flex flex-col gap-1.5 pt-1',
+                              children: m.attachments.map(a =>
+                                jsx(AttachmentView, { message: m, att: a }, a.id || a.name))
+                            })
+                          : null
+                      ]
+                    }, m.id + m.peer)
+                  )
+                })
+              : jsx('div', { className: 'text-(--ui-text-tertiary)', children: 'No messages yet.' }),
+            jsx('textarea', {
+              className: fieldCls, rows: 3, placeholder: 'message the group (end-to-end encrypted)',
+              value: groupReplyBody, onChange: e => setGroupReplyBody(e.target.value),
+              onPaste: e => {
+                if (e.clipboardData && e.clipboardData.files.length) {
+                  stageFiles(e.clipboardData.files, setGroupReplyStaged)
+                }
+              }
+            }),
+            stagedChips(groupReplyStaged, setGroupReplyStaged),
+            jsxs('div', {
+              className: 'flex gap-1',
+              children: [
+                jsx('button', {
+                  type: 'button', className: btnCls,
+                  onClick: () =>
+                    act(async () => {
+                      await post('/send', {
+                        group_id: threadGroup, message: groupReplyBody,
+                        attachments: groupReplyStaged.map(s => s.path)
+                      })
+                      setGroupReplyBody('')
+                      setGroupReplyStaged([])
+                      const data = await rest(`/group/${encodeURIComponent(threadGroup)}`)
+                      setGroupData(data)
+                    }),
+                  children: 'Send to group'
+                })
+              ]
+            })
+          ]
+        }),
+
+      tab === 'inbox' && !threadPeer && !threadGroup &&
+        jsxs('div', {
+          className: 'flex flex-col gap-2',
+          children: [
+            (state.groups || []).length || true
+              ? jsxs('div', {
+                  className: 'flex flex-col gap-1.5',
+                  children: [
+                    jsxs('div', {
+                      className: 'flex items-center justify-between',
+                      children: [
+                        jsx('span', { className: sectionTitleCls, children: 'Groups' }),
+                        jsx('button', {
+                          type: 'button', className: btnCls,
+                          onClick: () => setShowGroupForm(v => !v),
+                          children: showGroupForm ? 'Cancel' : '＋ New group'
+                        })
+                      ]
+                    }),
+                    ...(state.groups || []).map(g =>
+                      jsxs('div', {
+                        className: convRowCls,
+                        onClick: () => openGroup(g.id),
+                        children: [
+                          jsx('div', {
+                            className: 'font-medium',
+                            children: `👥 ${g.name}`
+                          }),
+                          jsx('div', {
+                            className: 'truncate text-(--ui-text-secondary)',
+                            children: g.members.map(m => m.name).join(', ')
+                          })
+                        ]
+                      }, g.id)
+                    ),
+                    showGroupForm
+                      ? jsxs('div', {
+                          className: cardCls,
+                          children: [
+                            jsx('input', {
+                              className: inputCls, placeholder: 'group name',
+                              value: groupName, onChange: e => setGroupName(e.target.value),
+                              autoComplete: 'off'
+                            }),
+                            jsx('div', {
+                              className: fieldLabelCls,
+                              children: 'Members (pick at least two)'
+                            }),
+                            contactChips(groupMembers, setGroupMembers),
+                            jsx('button', {
+                              type: 'button', className: primaryBtnCls,
+                              onClick: () =>
+                                act(async () => {
+                                  const created = await post('/groups', {
+                                    name: groupName, members: groupMembers
+                                  })
+                                  setGroupName('')
+                                  setGroupMembers([])
+                                  setShowGroupForm(false)
+                                  await openGroup(created.id)
+                                }),
+                              children: 'Create group'
+                            })
+                          ]
+                        })
+                      : null
+                  ]
+                })
+              : null,
             conversations.length
               ? conversations.map(conv =>
                   jsxs('div', {
-                    className: 'cursor-pointer rounded-md border border-(--ui-stroke-secondary) p-2',
+                    className: convRowCls,
                     onClick: () => openThread(conv.peer),
                     children: [
                       jsxs('div', {
@@ -471,7 +685,12 @@ function RelayPage() {
                       }),
                       jsx('div', {
                         className: 'truncate text-(--ui-text-secondary)',
-                        children: conv.latest.preview || '(undecryptable message)'
+                        children: [
+                          conv.latest.group
+                            ? `👥 ${conv.latest.group.name || 'group'} · `
+                            : '',
+                          conv.latest.preview || '(undecryptable message)'
+                        ].join('')
                       })
                     ]
                   }, conv.peer)
@@ -500,6 +719,11 @@ function RelayPage() {
                     jsx('option', { value: c.display }, c.sign_pub)
                   )
                 }),
+                jsx('label', {
+                  className: fieldLabelCls,
+                  children: 'Also send to (optional — each gets their own copy; for a shared thread, make a group instead)'
+                }),
+                contactChips(extraTos, setExtraTos),
                 jsx('label', { className: fieldLabelCls, children: 'Message' }),
                 jsx('textarea', {
                   className: fieldCls, rows: 4, placeholder: 'message (end-to-end encrypted) — paste or drop files to attach them',
@@ -535,13 +759,28 @@ function RelayPage() {
                           type: 'button', className: primaryBtnCls,
                           onClick: () =>
                             act(async () => {
-                              const r = await post('/send', {
-                                contact: sendTo, message: sendBody,
-                                attachments: staged.map(s => s.path)
-                              })
-                              setSendStatus(r.status)
+                              const targets = [sendTo, ...extraTos]
+                                .map(s => (s || '').trim()).filter(Boolean)
+                              const unique = [...new Set(targets)]
+                              if (unique.length > 1) {
+                                const r = await post('/send', {
+                                  contacts: unique, message: sendBody,
+                                  attachments: staged.map(s => s.path)
+                                })
+                                const failed = (r.failed || []).length
+                                setSendStatus(
+                                  `sent to ${r.sent.length}` +
+                                  (failed ? ` · ${failed} failed` : ''))
+                              } else {
+                                const r = await post('/send', {
+                                  contact: sendTo, message: sendBody,
+                                  attachments: staged.map(s => s.path)
+                                })
+                                setSendStatus(r.status)
+                              }
                               setSendBody('')
                               setStaged([])
+                              setExtraTos([])
                             }),
                           children: 'Send'
                         })

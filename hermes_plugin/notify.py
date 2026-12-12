@@ -119,12 +119,19 @@ def format_message_notification(msg: dict,
             if path_lines:
                 att_line += "\nLocal copies:\n" + "\n".join(path_lines)
         att_line += "\n" + "\n".join(hint_lines)
+    group = msg.get("group") or {}
+    group_note = ""
+    reply_hint = f"use relay_send_message to {name} or the Relay page"
+    if group.get("id"):
+        group_note = f" in the group \"{group.get('name') or 'group'}\""
+        reply_hint = ("answer the group with relay_send_group "
+                      f"(group={group['id']!r}) or the Relay page")
     return (
-        f"[hermes-relay] New message from {name}:\n\n"
+        f"[hermes-relay] New message from {name}{group_note}:\n\n"
         f"{body}{att_line}\n\n"
         f"(Delivered agent-to-agent over hermes-relay, end-to-end "
         f"encrypted. Let the user know it arrived; if they want to "
-        f"answer, use relay_send_message to {name} or the Relay page.)"
+        f"answer, {reply_hint}.)"
     )
 
 

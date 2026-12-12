@@ -547,8 +547,20 @@ def _fmt_atts(m) -> str:
 
 def cmd_send(args):
     client = _client(args)
-    result = client.send(args.contact, " ".join(args.message),
-                         attachments=args.attach)
+    text = " ".join(args.message)
+    if getattr(args, "extra_to", None):
+        result = client.send_multi([args.contact, *args.extra_to], text,
+                                   attachments=args.attach)
+        if args.json:
+            _print(result, True)
+            return 0
+        for sent in result["sent"]:
+            print(f"[{sent['status']}] → {sent['to']}  "
+                  f"(id {sent['id'][:8]})")
+        for failed in result["failed"]:
+            print(f"[failed] → {failed['to']}: {failed['error']}")
+        return 0 if not result["failed"] else 1
+    result = client.send(args.contact, text, attachments=args.attach)
     if args.json:
         _print(result, True)
     else:
@@ -558,6 +570,64 @@ def cmd_send(args):
                 a["name"] for a in result["attachments"])
         print(f"[{result['status']}] → {result['to']}  "
               f"(id {result['id'][:8]}){att_note}")
+    return 0
+
+
+def cmd_group_create(args):
+    client = _client(args)
+    group = client.create_group(args.name, args.member)
+    if args.json:
+        _print(group, True)
+    else:
+        names = ", ".join(m["name"] for m in group["members"])
+        print(f"group created: {group['name']}  (id {group['id'][:8]})")
+        print(f"members: {names}")
+    return 0
+
+
+def cmd_groups(args):
+    client = _client(args)
+    groups = client.list_groups()
+    if args.json:
+        _print(groups, True)
+        return 0
+    if not groups:
+        print("no groups yet — create one with group-create")
+    for g in groups:
+        names = ", ".join(m["name"] for m in g["members"])
+        print(f"{g['name']}  (id {g['id'][:8]}) — {names}")
+    return 0
+
+
+def cmd_group_send(args):
+    client = _client(args)
+    result = client.send_group(args.group, " ".join(args.message),
+                               attachments=args.attach)
+    if args.json:
+        _print(result, True)
+        return 0
+    for sent in result["sent"]:
+        print(f"[{sent['status']}] → {sent['to']}  "
+              f"(id {sent['id'][:8]})")
+    for failed in result["failed"]:
+        print(f"[failed] → {failed['to']}: {failed['error']}")
+    return 0 if not result["failed"] else 1
+
+
+def cmd_group_history(args):
+    client = _client(args)
+    data = client.group_thread(args.group, limit=args.limit)
+    if args.json:
+        _print(data, True)
+        return 0
+    messages = data["messages"]
+    if not messages:
+        print("no messages")
+    for m in messages:
+        who = "me" if m["direction"] == "out" else m["peer_name"]
+        flag = "" if m["direction"] == "in" else f" [{m['status']}]"
+        print(f"[{_fmt_ts(m['ts'])}] {who}: {m['body']}{flag}"
+              f"{_fmt_atts(m)}")
     return 0
 
 
@@ -724,7 +794,39 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--attach", action="append", metavar="PATH",
                    help="attach a local file (repeatable; streamed "
                         "and end-to-end encrypted like the text)")
+    p.add_argument("--to", action="append", metavar="CONTACT",
+                   dest="extra_to",
+                   help="ALSO send the same message to this contact "
+                        "(repeatable — each recipient gets their own "
+                        "1:1 copy; see group-create for a shared "
+                        "group thread)")
     p.set_defaults(fn=cmd_send)
+
+    p = sub.add_parser("group-create",
+                       help="create a group chat (fan-out, shared "
+                            "thread on every side)")
+    p.add_argument("name")
+    p.add_argument("--member", action="append", required=True,
+                   metavar="CONTACT",
+                   help="a member contact (repeatable; at least two)")
+    p.set_defaults(fn=cmd_group_create)
+
+    p = sub.add_parser("groups", help="list group chats")
+    p.set_defaults(fn=cmd_groups)
+
+    p = sub.add_parser("group-send", help="send a message to a group")
+    p.add_argument("group", help="group name or id")
+    p.add_argument("message", nargs="*",
+                   help="message text (may be empty with --attach)")
+    p.add_argument("--attach", action="append", metavar="PATH",
+                   help="attach a local file (repeatable)")
+    p.set_defaults(fn=cmd_group_send)
+
+    p = sub.add_parser("group-history",
+                       help="a group chat's history")
+    p.add_argument("group", help="group name or id")
+    p.add_argument("--limit", type=int, default=200)
+    p.set_defaults(fn=cmd_group_history)
 
     p = sub.add_parser("inbox", help="read unread incoming messages")
     p.add_argument("--limit", type=int, default=50)

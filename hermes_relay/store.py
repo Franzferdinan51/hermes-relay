@@ -88,6 +88,13 @@ CREATE TABLE IF NOT EXISTS pending_lookups (
     created_at REAL NOT NULL,
     UNIQUE(kind, target)
 );
+CREATE TABLE IF NOT EXISTS groups (
+    id         TEXT PRIMARY KEY,        -- uuid hex
+    name       TEXT NOT NULL DEFAULT '',
+    members    TEXT NOT NULL DEFAULT '[]', -- JSON list of sign_pubs (incl. owner)
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS blobs (
     blob_id    TEXT PRIMARY KEY,        -- sha256(ciphertext) hex
     msg_id     TEXT,                    -- referencing message; NULL = orphan (GC-eligible)
@@ -134,6 +141,16 @@ class Store:
             # of the stored wire ciphertext, so they need no column.
             self.conn.execute(
                 "ALTER TABLE messages ADD COLUMN attachments TEXT")
+        if "group_id" not in cols:
+            # Group fan-out (docs/GROUPS.md): the group this message
+            # belongs to, when any. Outgoing copies carry it from
+            # send time; incoming rows are backfilled by the client
+            # when the decrypted payload's group block is first seen.
+            self.conn.execute(
+                "ALTER TABLE messages ADD COLUMN group_id TEXT")
+            self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_messages_group"
+                " ON messages(group_id, ts)")
         self.conn.commit()
 
     def close(self):
@@ -511,15 +528,16 @@ class Store:
 
     def add_message(self, *, msg_id, peer, direction, ts, status,
                     wire_ct=None, local_ct=None, receipt_sig=None,
-                    peer_box=None, attachments=None) -> bool:
+                    peer_box=None, attachments=None, group_id=None) -> bool:
         try:
             self.conn.execute(
                 "INSERT INTO messages(id, peer, peer_box, direction, wire_ct,"
-                " local_ct, ts, status, receipt_sig, attachments)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                " local_ct, ts, status, receipt_sig, attachments, group_id)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 (msg_id, peer, peer_box, direction, wire_ct, local_ct, ts,
                  status, receipt_sig,
-                 json.dumps(attachments) if attachments else None))
+                 json.dumps(attachments) if attachments else None,
+                 group_id))
             self.conn.commit()
             return True
         except sqlite3.IntegrityError:
@@ -604,6 +622,66 @@ class Store:
             "UPDATE messages SET status=?, receipt_sig=COALESCE(?, receipt_sig)"
             " WHERE id=?", (status, receipt_sig, msg_id))
         self.conn.commit()
+
+    # ------------------------------------------------------------------
+    # groups — fan-out group chats (docs/GROUPS.md). A group is a
+    # local record: id + name + member sign_pubs. There is no group
+    # key and no group server; sending fans out one ordinary
+    # encrypted message per member, each copy carrying the group
+    # block inside its payload. The roster a member holds is the one
+    # from the most recent group message they received (or created).
+    # ------------------------------------------------------------------
+    def upsert_group(self, *, group_id, name, members, ts):
+        self.conn.execute(
+            "INSERT INTO groups(id, name, members, created_at, updated_at)"
+            " VALUES (?,?,?,?,?)"
+            " ON CONFLICT(id) DO UPDATE SET"
+            " name=excluded.name, members=excluded.members,"
+            " updated_at=excluded.updated_at",
+            (group_id, name or "", json.dumps(list(members or [])), ts, ts))
+        self.conn.commit()
+
+    def get_group(self, group_id: str):
+        row = self.conn.execute(
+            "SELECT * FROM groups WHERE id=?", (group_id,)).fetchone()
+        if row is None:
+            return None
+        data = dict(row)
+        data["members"] = json.loads(data["members"] or "[]")
+        return data
+
+    def list_groups(self):
+        rows = self.conn.execute(
+            "SELECT * FROM groups ORDER BY updated_at DESC")
+        out = []
+        for row in rows:
+            data = dict(row)
+            data["members"] = json.loads(data["members"] or "[]")
+            out.append(data)
+        return out
+
+    def set_message_group(self, msg_id: str, group_id: str):
+        self.conn.execute(
+            "UPDATE messages SET group_id=? WHERE id=? AND group_id IS NULL",
+            (group_id, msg_id))
+        self.conn.commit()
+
+    def list_messages_by_group(self, group_id: str, limit: int = 200):
+        """The NEWEST `limit` messages of a group, chronological —
+        same recent-end semantics as list_messages."""
+        rows = self.conn.execute(
+            "SELECT * FROM messages WHERE group_id=? ORDER BY ts DESC"
+            " LIMIT ?", (group_id, limit))
+        return [dict(r) for r in reversed(list(rows))]
+
+    def ungrouped_incoming(self, limit: int = 300):
+        """Recent incoming rows whose group block (if any) has not
+        been backfilled into group_id yet — the client's group views
+        open these once and file them."""
+        rows = self.conn.execute(
+            "SELECT * FROM messages WHERE direction='in'"
+            " AND group_id IS NULL ORDER BY ts DESC LIMIT ?", (limit,))
+        return [dict(r) for r in rows]
 
     # ------------------------------------------------------------------
     # attachment blob references — the ciphertext FILES live in

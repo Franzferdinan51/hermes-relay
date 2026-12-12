@@ -150,6 +150,31 @@ def mark_read(args, **kwargs):
         all=bool(args.get("all", False))))
 
 
+def send_message_multi(args, **kwargs):
+    return _run(lambda c: c.send_multi(
+        args["contacts"], args["message"],
+        attachments=args.get("attachments")))
+
+
+def create_group(args, **kwargs):
+    return _run(lambda c: c.create_group(args["name"], args["members"]))
+
+
+def list_groups(args, **kwargs):
+    return _run(lambda c: {"groups": c.list_groups()})
+
+
+def send_group(args, **kwargs):
+    return _run(lambda c: c.send_group(
+        args["group"], args["message"],
+        attachments=args.get("attachments")))
+
+
+def group_history(args, **kwargs):
+    return _run(lambda c: c.group_thread(
+        args["group"], limit=int(args.get("limit", 200))))
+
+
 def history(args, **kwargs):
     return _run(lambda c: {"messages": c.history(
         args.get("contact"), limit=int(args.get("limit", 200)))})
@@ -196,6 +221,11 @@ HANDLERS = {
     "relay_accept_request": accept_request,
     "relay_decline_request": decline_request,
     "relay_send_message": send_message,
+    "relay_send_message_multi": send_message_multi,
+    "relay_create_group": create_group,
+    "relay_list_groups": list_groups,
+    "relay_send_group": send_group,
+    "relay_group_history": group_history,
     "relay_inbox": inbox,
     "relay_mark_read": mark_read,
     "relay_download_attachment": download_attachment,

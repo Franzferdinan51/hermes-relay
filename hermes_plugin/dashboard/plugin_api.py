@@ -366,9 +366,20 @@ def _decorate_media(messages, client, request=None) -> None:
 
 
 class SendBody(BaseModel):
-    contact: str
+    contact: Optional[str] = None
     message: str
     attachments: Optional[List[str]] = None
+    contacts: Optional[List[str]] = None  # multi-send (each gets a 1:1 copy)
+    group_id: Optional[str] = None       # send to a group instead
+
+
+class GroupCreateBody(BaseModel):
+    name: str
+    members: List[str]
+
+
+class GroupTargetBody(BaseModel):
+    group_id: str
 
 
 class AddBody(BaseModel):
@@ -433,6 +444,7 @@ def state(request: Request) -> dict:
             "relay_id": c.relay_id,
             "pending_lookups": c.pending_lookups(),
             "contacts": c.list_contacts(),
+            "groups": c.list_groups(),
             "blocked": c.list_blocked(),
             "requests": c.list_requests(),
             "inbox": c.inbox_view(limit=200),
@@ -472,11 +484,40 @@ def thread_read(body: TargetBody) -> dict:
     return _call(_client().mark_thread_read, body.target)
 
 
+@router.get("/group/{group_id}")
+def group_thread(group_id: str, request: Request) -> dict:
+    c = _client()
+
+    def build():
+        data = c.group_thread(group_id)
+        _decorate_media(data.get("messages"), c, request)
+        return data
+
+    return _call(build)
+
+
+@router.post("/group/read")
+def group_read(body: GroupTargetBody) -> dict:
+    return _call(_client().mark_group_read, body.group_id)
+
+
+@router.post("/groups")
+def create_group(body: GroupCreateBody) -> dict:
+    return _call(_client().create_group, body.name, body.members)
+
+
 @router.post("/send")
 def send(body: SendBody) -> dict:
     client = _client()
-    result = _call(client.send, body.contact, body.message,
-                   attachments=body.attachments)
+    if body.group_id:
+        result = _call(client.send_group, body.group_id, body.message,
+                       attachments=body.attachments)
+    elif body.contacts:
+        result = _call(client.send_multi, body.contacts, body.message,
+                       attachments=body.attachments)
+    else:
+        result = _call(client.send, body.contact, body.message,
+                       attachments=body.attachments)
     # Staged uploads are single-use: once the send has encrypted them
     # into the blob store, the plaintext staging copies go away.
     staging = Path(client.home) / "staging"

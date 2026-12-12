@@ -205,6 +205,27 @@ hermes-relay send "John Doe" "watch this" --attach clip.mp4 --attach notes.pdf
   sanctioned door — ctx.rest's multipart upload channel, which
   carries the host's auth.
 
+## Group chats & multi-send
+
+Two ways to reach more than one person:
+
+- **Multi-send** — the same message to several contacts at once.
+  Each recipient gets an ordinary 1:1 copy in their own thread; one
+  failing recipient never blocks the others. CLI: `send Bob "…"
+  --to Carol`; desktop: the composer's "also send to" chips; agents:
+  `send_message_multi` / `relay_send_message_multi`.
+- **Group chats** — an ongoing shared thread. A group is a name plus
+  a member list (everyone must already be an accepted contact);
+  sending fans out one encrypted copy per member, each carrying the
+  group block inside its signed payload, so every side files it
+  under the same group. No group server, no shared group key in v1,
+  roster fixed at creation — the design and its honest trade-offs
+  are in [docs/GROUPS.md](docs/GROUPS.md). CLI:
+  `group-create "Weekend" --member Bob --member Carol`, then
+  `group-send Weekend "…"`; the desktop page lists groups above the
+  inbox with a create form; agents get `create_group` /
+  `send_group` / `group_history` tools.
+
 ## Run the daemon at login (macOS)
 
 `hermes-relay daemon start` runs the daemon by hand, so a reboot
@@ -348,7 +369,13 @@ contacts block|unblock                     blocking (see Security);
 requests list|accept|decline|block         pending contact requests
                                            (accept/decline/block take the
                                            8-char id shown by `requests list`)
-send · inbox · history                     messaging
+send [--to CONTACT …] · inbox · history    messaging (repeat --to to send
+                                           the same text to several
+                                           contacts at once, each gets
+                                           their own 1:1 copy)
+group-create · groups · group-send ·       group chats (fan-out: one
+group-history                              encrypted copy per member,
+                                           shared thread — docs/GROUPS.md)
 read --contact X | --id ID… | --all        mark messages read (local
                                            only — no read receipts)
 export [--format json|text]                export chats + account info
@@ -369,9 +396,10 @@ Tools mirroring the CLI, so any MCP-capable agent can use the relay:
 `rename_contact`, `remove_contact`, `block_contact`, `unblock_contact`,
 `list_blocked`, `add_contact`, `add_contact_by_id`, `contact_requests`,
 `accept_request`,
-`decline_request`, `send_message`, `inbox`, `relay_mark_read`,
-`relay_download_attachment`, `history`, `export_chat`,
-`get_settings`, `update_settings`, `delete_account`.
+`decline_request`, `send_message`, `send_message_multi`, `inbox`,
+`relay_mark_read`, `relay_download_attachment`, `history`,
+`export_chat`, `create_group`, `list_groups`, `send_group`,
+`group_history`, `get_settings`, `update_settings`, `delete_account`.
 
 Example MCP client config:
 

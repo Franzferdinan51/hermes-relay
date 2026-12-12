@@ -195,6 +195,17 @@ receipt.** Success stores the ciphertext and returns:
 delivered ONLY on a `200` whose receipt dual-verifies against the
 contact's keys and names the message id.
 
+**Group fan-out (optional payload field).** A payload MAY carry a
+`group` object — `{"id": "<uuid hex>", "name": "...", "members":
+["<sign_pub>", ...]}` — marking the message as one copy of a group
+fan-out (design: docs/GROUPS.md). The object rides inside the
+signed payload; `members` is the full roster including the sender,
+as asserted by the sender. Receivers that understand it file the
+message under the group; receivers that don't ignore the field and
+show a plain 1:1 message (§10). There is no group envelope type and
+no group key in v1: each copy is an ordinary §5.3 message with its
+own id and receipt.
+
 ### 5.4 Store-and-forward
 
 Sending to an unreachable peer queues the envelope locally (with its

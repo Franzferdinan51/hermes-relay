@@ -817,7 +817,8 @@ class RelayClient:
             except OSError:
                 pass
 
-    def send(self, query: str, body: str, attachments=None) -> dict:
+    def send(self, query: str, body: str, attachments=None,
+             group: dict | None = None) -> dict:
         contact = self.resolve(query)
         if contact["status"] != "accepted":
             raise RelayError(
@@ -861,7 +862,7 @@ class RelayClient:
                 prepared.append((wire["blob"], wire["ct_size"]))
         envelope, inner = build_message_envelope(
             self.identity, contact, body,
-            attachments=wire_metas or None)
+            attachments=wire_metas or None, group=group)
         self.store.add_message(
             msg_id=inner["id"], peer=contact["sign_pub"],
             peer_box=contact["box_pub"], direction="out", ts=inner["ts"],
@@ -869,7 +870,8 @@ class RelayClient:
             wire_ct=json.dumps({"kem_ct": envelope["kem_ct"],
                                 "ct": envelope["ct"]}),
             local_ct=self._encrypt_local(body),
-            attachments=local_metas or None)
+            attachments=local_metas or None,
+            group_id=(group or {}).get("id"))
         for blob_id, ct_size in prepared:
             self.store.add_blob(blob_id, ct_size, "out",
                                 peer=contact["sign_pub"],
@@ -906,6 +908,149 @@ class RelayClient:
                      "size": m["size"], "sha256": m["sha256"]}
                     for m in wire_metas]}
 
+    # ------------------------------------------------------------------
+    # multi-send + groups (docs/GROUPS.md). Multi-send is one text to
+    # several 1:1 contacts — separate envelopes, separate threads.
+    # A group is fan-out with a shared thread identity: every member
+    # gets their own encrypted copy whose payload carries the group
+    # block, so each side files it under the same group.
+    # ------------------------------------------------------------------
+    def send_multi(self, queries: list[str], body: str,
+                   attachments=None) -> dict:
+        """Send the same message to several contacts at once. Each
+        recipient is an independent send: one failing (unknown name,
+        not accepted yet) never blocks the others. Returns
+        {"sent": [send results], "failed": [{to, error}]}."""
+        sent, failed = [], []
+        for query in queries:
+            try:
+                sent.append(self.send(query, body,
+                                      attachments=attachments))
+            except Exception as exc:
+                failed.append({"to": query, "error": str(exc)})
+        return {"sent": sent, "failed": failed}
+
+    def _present_group(self, row: dict) -> dict:
+        members = []
+        for sign_pub in row["members"]:
+            contact = self.store.get_contact(sign_pub)
+            if sign_pub == self.identity.sign_pub_b64:
+                name = self.identity.name or "You"
+            elif contact:
+                name = contact.get("label") or contact.get("name") \
+                    or sign_pub[:12]
+            else:
+                name = sign_pub[:12]
+            members.append({"sign_pub": sign_pub, "name": name,
+                            "self": sign_pub == self.identity.sign_pub_b64})
+        return {"id": row["id"], "name": row["name"],
+                "members": members, "created_at": row["created_at"],
+                "updated_at": row["updated_at"]}
+
+    def create_group(self, name: str, member_queries: list[str]) -> dict:
+        """Create a group with the named contacts (all must be
+        accepted contacts). The roster — your own key included — is
+        fixed at creation in v1; see docs/GROUPS.md."""
+        if not (name or "").strip():
+            raise RelayError("a group needs a name")
+        members = [self.identity.sign_pub_b64]
+        for query in member_queries:
+            contact = self.resolve(query)
+            if contact["status"] != "accepted":
+                raise RelayError(
+                    f"{contact['display']} is not an accepted contact "
+                    f"yet (status: {contact['status']})")
+            if contact["sign_pub"] not in members:
+                members.append(contact["sign_pub"])
+        if len(members) < 3:
+            raise RelayError(
+                "a group needs at least two other members "
+                "(for one person, just send them a message)")
+        import time as _time
+        import uuid as _uuid
+        group_id = _uuid.uuid4().hex
+        self.store.upsert_group(group_id=group_id, name=name.strip(),
+                                members=members, ts=_time.time())
+        return self._present_group(self.store.get_group(group_id))
+
+    def resolve_group(self, ref: str) -> dict:
+        row = self.store.get_group(ref)
+        if row:
+            return row
+        matches = [g for g in self.store.list_groups()
+                   if g["name"].lower() == (ref or "").lower()]
+        if len(matches) == 1:
+            return matches[0]
+        if matches:
+            raise RelayError(
+                f"several groups are named {ref!r} — use the group id")
+        raise RelayError(f"no group matches {ref!r}")
+
+    def list_groups(self) -> list[dict]:
+        self._backfill_groups()
+        return [self._present_group(g) for g in self.store.list_groups()]
+
+    def send_group(self, ref: str, body: str, attachments=None) -> dict:
+        """Fan one message out to every member of a group. Each
+        member gets an ordinary encrypted copy (their own envelope,
+        their own delivery state) whose payload carries the group
+        block. A member who can't be sent to (removed contact,
+        blocked) is reported, never silently dropped."""
+        group = self.resolve_group(ref)
+        block = {"id": group["id"], "name": group["name"],
+                 "members": group["members"]}
+        sent, failed = [], []
+        for sign_pub in group["members"]:
+            if sign_pub == self.identity.sign_pub_b64:
+                continue
+            contact = self.store.get_contact(sign_pub)
+            if contact is None:
+                failed.append({"to": sign_pub[:12],
+                               "error": "not a contact anymore"})
+                continue
+            try:
+                sent.append(self.send(sign_pub, body,
+                                      attachments=attachments,
+                                      group=block))
+            except Exception as exc:
+                failed.append({"to": contact.get("label")
+                               or contact.get("name") or sign_pub[:12],
+                               "error": str(exc)})
+        if not sent and failed:
+            raise RelayError(
+                "group send failed for every member: "
+                + "; ".join(f["error"] for f in failed))
+        return {"group": self._present_group(group),
+                "sent": sent, "failed": failed}
+
+    def _backfill_groups(self):
+        """Open recent unfiled incoming messages once so any group
+        copies among them land in their group (the filing happens as
+        a side effect of _present)."""
+        for msg in self.store.ungrouped_incoming():
+            self._present(msg)
+
+    def group_thread(self, ref: str, limit: int = 200) -> dict:
+        # Backfill FIRST: a group we only know from incoming messages
+        # doesn't exist locally until a group copy has been filed.
+        self._backfill_groups()
+        group = self.resolve_group(ref)
+        messages = [self._enrich_peer(self._present(m)) for m in
+                    self.store.list_messages_by_group(group["id"],
+                                                      limit=limit)]
+        return {"group": self._present_group(group),
+                "messages": messages}
+
+    def mark_group_read(self, ref: str) -> dict:
+        self._backfill_groups()
+        group = self.resolve_group(ref)
+        marked = 0
+        for msg in self.store.list_messages_by_group(group["id"],
+                                                     limit=500):
+            if msg["direction"] == "in" and msg["status"] == "unread":
+                marked += self.store.mark_read(msg["id"])
+        return {"read": True, "group": group["id"], "marked": marked}
+
     def _present(self, msg: dict) -> dict:
         contact = self.store.get_contact(msg["peer"])
         inner = None
@@ -919,12 +1064,35 @@ class RelayClient:
                 if msg.get("local_ct") else None
             name = (contact or {}).get("label") or (contact or {}).get("name") \
                 or msg["peer"][:12]
+        group_info = None
+        if msg["direction"] == "in" and inner:
+            block = inner.get("group")
+            if isinstance(block, dict) and block.get("id"):
+                # First sight of this group copy: file the message
+                # under the group and learn/refresh the roster the
+                # sender asserted (docs/GROUPS.md — the roster is
+                # sender-signed, like the body).
+                members = [m for m in block.get("members") or []
+                           if isinstance(m, str)]
+                if msg["peer"] not in members:
+                    members.append(msg["peer"])
+                self.store.upsert_group(
+                    group_id=block["id"], name=block.get("name") or "",
+                    members=members, ts=msg["ts"])
+                self.store.set_message_group(msg["id"], block["id"])
+                group_info = {"id": block["id"],
+                              "name": block.get("name") or ""}
+        if group_info is None and msg.get("group_id"):
+            row = self.store.get_group(msg["group_id"])
+            group_info = {"id": msg["group_id"],
+                          "name": (row or {}).get("name") or ""}
         return {
             "id": msg["id"], "peer": msg["peer"], "peer_name": name,
             "direction": msg["direction"], "ts": msg["ts"],
             "status": msg["status"], "body": body,
             "receipt_sig": msg.get("receipt_sig"),
             "attachments": self._public_attachments(msg, inner),
+            "group": group_info,
         }
 
     def inbox(self, limit: int = 50, mark_read: bool = True):
