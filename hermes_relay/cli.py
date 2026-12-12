@@ -307,6 +307,37 @@ def _daemon_stop(home: Path):
         pidfile.unlink()
 
 
+def _health_probe_host(keyfile):
+    """Where `daemon status` should send its /health probe.
+
+    The daemon listens on its configured bind address, so probing
+    127.0.0.1 only reaches loopback or wildcard binds — a daemon bound
+    to one specific address (e.g. a tailnet IP) reported
+    'health: unreachable' while perfectly healthy (seen on the
+    Grievous install, 2026-12-12). Wildcard binds are probed via
+    loopback; anything else is probed at the bind address itself."""
+    bind = str(keyfile.get("bind") or "").strip()
+    if bind in ("", "0.0.0.0", "::"):
+        return "127.0.0.1"
+    return bind
+
+
+def _health_url(keyfile):
+    host = _health_probe_host(keyfile)
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"  # IPv6 literal
+    return f"http://{host}:{keyfile.get('port')}/health"
+
+
+# The status probe talks to the owner's own daemon at its bind
+# address; an http_proxy inherited from the environment must never
+# route it (proxies drop or refuse such requests, which read as
+# 'unreachable' — and 127.0.0.1 being in no_proxy while the actual
+# bind address is not made the old probe fail inconsistently).
+_NO_PROXY_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}))
+
+
 def cmd_daemon(args):
     home = _home(args)
     if args.action == "start":
@@ -343,9 +374,8 @@ def cmd_daemon(args):
         keyfile = load_keyfile_at(home)
         health = "unreachable"
         try:
-            with urllib.request.urlopen(
-                    f"http://127.0.0.1:{keyfile.get('port')}/health",
-                    timeout=3) as resp:
+            with _NO_PROXY_OPENER.open(
+                    _health_url(keyfile), timeout=3) as resp:
                 health = resp.read().decode()
         except Exception:
             pass
