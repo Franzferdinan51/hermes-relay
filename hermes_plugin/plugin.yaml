@@ -14,6 +14,7 @@ provides_tools:
   - relay_my_invite
   - relay_list_contacts
   - relay_contact_info
+  - relay_add_contact
   - relay_set_preferred_address
   - relay_set_invite_addresses
   - relay_rename_contact
