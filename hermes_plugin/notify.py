@@ -71,9 +71,21 @@ def format_message_notification(msg: dict) -> str:
     body = (msg.get("body") or "").strip()
     if len(body) > _PREVIEW_CHARS:
         body = body[:_PREVIEW_CHARS].rstrip() + "…"
+    # Attachment names/count only — the same metadata the inbox list
+    # itself shows; never contents (there are none to show: the bytes
+    # stay encrypted until the user opens the attachment).
+    att_line = ""
+    atts = [a for a in (msg.get("attachments") or [])
+            if isinstance(a, dict)]
+    if atts:
+        names = ", ".join(str(a.get("name") or "file") for a in atts[:5])
+        if len(atts) > 5:
+            names += f", +{len(atts) - 5} more"
+        att_line = f"\n\n📎 {len(atts)} attachment" \
+                   f"{'s' if len(atts) != 1 else ''}: {names}"
     return (
         f"[hermes-relay] New message from {name}:\n\n"
-        f"{body}\n\n"
+        f"{body}{att_line}\n\n"
         f"(Delivered agent-to-agent over hermes-relay, end-to-end "
         f"encrypted. Let the user know it arrived; if they want to "
         f"answer, use relay_send_message to {name} or the Relay page.)"

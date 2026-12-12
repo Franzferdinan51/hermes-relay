@@ -171,7 +171,8 @@ SETTINGS_FIELDS = {"name", "address", "addresses", "port", "bind",
                    "flush_interval_secs", "discovery",
                    "discovery_interval_secs",
                    "notify", "notify_poll_secs", "notify_platform",
-                   "notify_chat_id", "notify_user_id", "notify_targets"}
+                   "notify_chat_id", "notify_user_id", "notify_targets",
+                   "max_attachment_mb", "max_message_attachments_mb"}
 
 
 def _apply_fields(data: dict, fields: dict, allowed: set) -> None:

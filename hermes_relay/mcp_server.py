@@ -126,9 +126,16 @@ TOOLS = [
     _tool("send_message",
           "Send an end-to-end encrypted message to an accepted contact "
           "(by name, label, or fingerprint). Queued automatically if the "
-          "peer is offline; delivered when their daemon is reachable.",
+          "peer is offline; delivered when their daemon is reachable. "
+          "attachments are local file paths on this machine — images, "
+          "videos, any files; they are streamed and encrypted like the "
+          "text (caps: max_attachment_mb per file, "
+          "max_message_attachments_mb per message).",
           {"contact": {"type": "string"},
-           "message": {"type": "string"}}, ["contact", "message"]),
+           "message": {"type": "string"},
+           "attachments": {"type": "array",
+                           "items": {"type": "string"}}},
+          ["contact", "message"]),
     _tool("inbox",
           "Read unread incoming messages (marks them read).",
           {"limit": {"type": "integer"}}),
@@ -182,7 +189,9 @@ TOOLS = [
                          "required": ["type"]}},
            "notify_platform": {"type": "string"},
            "notify_chat_id": {"type": "string"},
-           "notify_user_id": {"type": "string"}}),
+           "notify_user_id": {"type": "string"},
+           "max_attachment_mb": {"type": "integer"},
+           "max_message_attachments_mb": {"type": "integer"}}),
     _tool("delete_account",
           "Permanently delete the hermes-relay account: keys, contacts "
           "and all messages are wiped. Requires confirm=true.",
@@ -247,7 +256,8 @@ class RelayMCPServer:
         if name == "decline_request":
             return {"declined": c.decline_request(args["request_id"])}
         if name == "send_message":
-            return c.send(args["contact"], args["message"])
+            return c.send(args["contact"], args["message"],
+                          attachments=args.get("attachments"))
         if name == "inbox":
             return {"messages": c.inbox(limit=int(args.get("limit", 50)))}
         if name == "history":
@@ -271,7 +281,10 @@ class RelayMCPServer:
                 notify_platform=args.get("notify_platform"),
                 notify_chat_id=args.get("notify_chat_id"),
                 notify_user_id=args.get("notify_user_id"),
-                notify_targets=args.get("notify_targets"))
+                notify_targets=args.get("notify_targets"),
+                max_attachment_mb=args.get("max_attachment_mb"),
+                max_message_attachments_mb=args.get(
+                    "max_message_attachments_mb"))
         if name == "delete_account":
             if args.get("confirm") is not True:
                 raise RelayError("delete_account requires confirm=true")

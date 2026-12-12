@@ -18,10 +18,111 @@
  */
 
 import { cn, host, ROUTES_AREA, SIDEBAR_NAV_AREA } from '@hermes/plugin-sdk'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
 const ID = 'hermes-relay'
+
+/** Direct URL of a plugin-API route on the gateway serving this page
+ * (for <img>/<video> sources and file staging uploads, which the JSON
+ * rest channel can't carry). Same origin, same gateway auth as the
+ * page itself. */
+function apiUrl(path) {
+  return `/api/plugins/hermes-relay${path}`
+}
+
+function fmtSize(bytes) {
+  if (!bytes && bytes !== 0) return ''
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
+}
+
+/**
+ * XSS-safe light rich text: **bold**, *italic*, `code`, [label](url)
+ * and bare http(s) links. Everything is built as React text/element
+ * nodes — React escapes text children, and no raw HTML is ever
+ * injected — so a hostile message body cannot smuggle markup in.
+ * Only http/https URLs become links.
+ */
+function renderRich(text) {
+  const src = String(text || '')
+  const pattern = /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(\*[^*\n]+\*)|(\[[^\]\n]+\]\((https?:\/\/[^)\s]+)\))|((?:https?:\/\/)[^\s<]+)/g
+  const out = []
+  let last = 0
+  let key = 0
+  let match
+  const pushText = chunk => {
+    if (!chunk) return
+    // Preserve line breaks without innerHTML: split into spans + <br>.
+    chunk.split('\n').forEach((line, i, arr) => {
+      if (line) out.push(line)
+      if (i < arr.length - 1) out.push(jsx('br', {}, `br-${key++}`))
+    })
+  }
+  while ((match = pattern.exec(src)) !== null) {
+    pushText(src.slice(last, match.index))
+    const [whole, code, bold, italic, mdLink, mdUrl, bareUrl] = match
+    if (code) {
+      out.push(jsx('code', {
+        className: 'rounded bg-(--ui-surface-secondary) px-1 font-mono text-[12px]',
+        children: code.slice(1, -1)
+      }, `k-${key++}`))
+    } else if (bold) {
+      out.push(jsx('strong', { children: bold.slice(2, -2) }, `k-${key++}`))
+    } else if (italic) {
+      out.push(jsx('em', { children: italic.slice(1, -1) }, `k-${key++}`))
+    } else if (mdLink) {
+      const label = mdLink.slice(1, mdLink.indexOf(']'))
+      out.push(jsx('a', {
+        href: mdUrl, target: '_blank', rel: 'noreferrer',
+        className: 'underline', children: label
+      }, `k-${key++}`))
+    } else if (bareUrl) {
+      out.push(jsx('a', {
+        href: bareUrl, target: '_blank', rel: 'noreferrer',
+        className: 'underline', children: bareUrl
+      }, `k-${key++}`))
+    }
+    last = match.index + whole.length
+  }
+  pushText(src.slice(last))
+  return out
+}
+
+/** One attachment inside a thread message: inline image/video/audio
+ * when it has arrived, a download chip for other types, a muted note
+ * when the blob hasn't landed (or was collected). Media is served
+ * decrypted by the plugin API — the same trust path as bodies. */
+function AttachmentView({ message, att }) {
+  const url = apiUrl(`/attachment/${encodeURIComponent(message.id)}/${encodeURIComponent(att.id)}`)
+  if (att.state !== 'ready') {
+    return jsx('div', {
+      className: 'text-(--ui-text-tertiary)',
+      children: `📎 ${att.name} (${fmtSize(att.size)}) — not downloaded yet`
+    })
+  }
+  if ((att.mime || '').startsWith('image/')) {
+    return jsx('img', {
+      src: url, alt: att.name,
+      className: 'max-h-96 max-w-full rounded-md border border-(--ui-stroke-secondary)'
+    })
+  }
+  if ((att.mime || '').startsWith('video/')) {
+    return jsx('video', {
+      src: url, controls: true,
+      className: 'max-h-96 max-w-full rounded-md border border-(--ui-stroke-secondary)'
+    })
+  }
+  if ((att.mime || '').startsWith('audio/')) {
+    return jsx('audio', { src: url, controls: true, className: 'w-full' })
+  }
+  return jsx('a', {
+    href: url, download: att.name, className: btnCls,
+    children: `📎 ${att.name} (${fmtSize(att.size)})`
+  })
+}
 
 /** Set in register(); components read it imperatively. */
 let CTX = null
@@ -75,6 +176,49 @@ function RelayPage() {
   const [threadPeer, setThreadPeer] = useState(null)
   const [threadData, setThreadData] = useState(null)
   const [replyBody, setReplyBody] = useState('')
+  const [staged, setStaged] = useState([])
+  const [replyStaged, setReplyStaged] = useState([])
+  const fileInputRef = useRef(null)
+  const replyFileInputRef = useRef(null)
+
+  // Stage picked/dropped/pasted files with the plugin API (raw body,
+  // streamed server-side); the returned paths are what /send takes.
+  const stageFiles = async (fileList, addStaged) => {
+    for (const file of Array.from(fileList || [])) {
+      try {
+        const resp = await fetch(apiUrl('/attachments/stage'), {
+          method: 'POST',
+          headers: { 'X-Relay-Filename': encodeURIComponent(file.name) },
+          body: file
+        })
+        if (!resp.ok) throw new Error(`staging failed (${resp.status})`)
+        const info = await resp.json()
+        addStaged(prev => [...prev, info])
+      } catch (e) {
+        setError(errText(e))
+      }
+    }
+  }
+
+  const stagedChips = (list, setList) =>
+    list.length
+      ? jsx('div', {
+          className: 'flex flex-wrap gap-1',
+          children: list.map((s, i) =>
+            jsxs('span', {
+              className: 'inline-flex items-center gap-1 rounded-full border border-(--ui-stroke-secondary) px-2 py-px text-[11px]',
+              children: [
+                `📎 ${s.name} (${fmtSize(s.size)})`,
+                jsx('button', {
+                  type: 'button',
+                  onClick: () => setList(prev => prev.filter((_, j) => j !== i)),
+                  children: '✕'
+                })
+              ]
+            }, s.path)
+          )
+        })
+      : null
 
   const openThread = async peer => {
     try {
@@ -224,25 +368,60 @@ function RelayPage() {
                           })
                         ]
                       }),
-                      jsx('div', { children: m.body })
+                      jsx('div', { children: renderRich(m.body) }),
+                      (m.attachments || []).length
+                        ? jsx('div', {
+                            className: 'flex flex-col gap-1.5 pt-1',
+                            children: m.attachments.map(a =>
+                              jsx(AttachmentView, { message: m, att: a }, a.id || a.name))
+                          })
+                        : null
                     ]
                   }, m.id)
                 )
               : jsx('div', { className: 'text-(--ui-text-tertiary)', children: 'No messages yet.' }),
             jsx('textarea', {
               className: fieldCls, rows: 3, placeholder: 'reply (end-to-end encrypted)',
-              value: replyBody, onChange: e => setReplyBody(e.target.value)
+              value: replyBody, onChange: e => setReplyBody(e.target.value),
+              onPaste: e => {
+                if (e.clipboardData && e.clipboardData.files.length) {
+                  stageFiles(e.clipboardData.files, setReplyStaged)
+                }
+              }
             }),
-            jsx('button', {
-              type: 'button', className: btnCls,
-              onClick: () =>
-                act(async () => {
-                  await post('/send', { contact: threadPeer, message: replyBody })
-                  setReplyBody('')
-                  const data = await rest(`/thread/${encodeURIComponent(threadPeer)}`)
-                  setThreadData(data)
+            stagedChips(replyStaged, setReplyStaged),
+            jsxs('div', {
+              className: 'flex gap-1',
+              children: [
+                jsx('input', {
+                  type: 'file', multiple: true, className: 'hidden',
+                  ref: replyFileInputRef,
+                  onChange: e => {
+                    stageFiles(e.target.files, setReplyStaged)
+                    e.target.value = ''
+                  }
                 }),
-              children: 'Reply'
+                jsx('button', {
+                  type: 'button', className: btnCls,
+                  onClick: () => replyFileInputRef.current && replyFileInputRef.current.click(),
+                  children: '📎 Attach'
+                }),
+                jsx('button', {
+                  type: 'button', className: btnCls,
+                  onClick: () =>
+                    act(async () => {
+                      await post('/send', {
+                        contact: threadPeer, message: replyBody,
+                        attachments: replyStaged.map(s => s.path)
+                      })
+                      setReplyBody('')
+                      setReplyStaged([])
+                      const data = await rest(`/thread/${encodeURIComponent(threadPeer)}`)
+                      setThreadData(data)
+                    }),
+                  children: 'Reply'
+                })
+              ]
             })
           ]
         }),
@@ -289,6 +468,13 @@ function RelayPage() {
               : jsx('div', { className: 'text-(--ui-text-tertiary)', children: 'No conversations yet. When a contact’s agent sends you something, it lands here. Click a conversation to open the full thread.' }),
             jsxs('div', {
               className: cardCls,
+              onDragOver: e => e.preventDefault(),
+              onDrop: e => {
+                e.preventDefault()
+                if (e.dataTransfer && e.dataTransfer.files.length) {
+                  stageFiles(e.dataTransfer.files, setStaged)
+                }
+              },
               children: [
                 jsx('div', { className: sectionTitleCls, children: 'Send a message' }),
                 jsx('label', { className: fieldLabelCls, children: 'To' }),
@@ -305,22 +491,50 @@ function RelayPage() {
                 }),
                 jsx('label', { className: fieldLabelCls, children: 'Message' }),
                 jsx('textarea', {
-                  className: fieldCls, rows: 4, placeholder: 'message (end-to-end encrypted)',
-                  value: sendBody, onChange: e => setSendBody(e.target.value)
+                  className: fieldCls, rows: 4, placeholder: 'message (end-to-end encrypted) — paste or drop files to attach them',
+                  value: sendBody, onChange: e => setSendBody(e.target.value),
+                  onPaste: e => {
+                    if (e.clipboardData && e.clipboardData.files.length) {
+                      stageFiles(e.clipboardData.files, setStaged)
+                    }
+                  }
                 }),
+                stagedChips(staged, setStaged),
                 jsxs('div', {
-                  className: 'flex items-center justify-end gap-2',
+                  className: 'flex items-center justify-between gap-2',
                   children: [
-                    jsx('span', { className: 'text-(--ui-text-tertiary)', children: sendStatus }),
+                    jsx('input', {
+                      type: 'file', multiple: true, className: 'hidden',
+                      ref: fileInputRef,
+                      onChange: e => {
+                        stageFiles(e.target.files, setStaged)
+                        e.target.value = ''
+                      }
+                    }),
                     jsx('button', {
-                      type: 'button', className: primaryBtnCls,
-                      onClick: () =>
-                        act(async () => {
-                          const r = await post('/send', { contact: sendTo, message: sendBody })
-                          setSendStatus(r.status)
-                          setSendBody('')
-                        }),
-                      children: 'Send'
+                      type: 'button', className: btnCls,
+                      onClick: () => fileInputRef.current && fileInputRef.current.click(),
+                      children: '📎 Attach'
+                    }),
+                    jsxs('div', {
+                      className: 'flex items-center gap-2',
+                      children: [
+                        jsx('span', { className: 'text-(--ui-text-tertiary)', children: sendStatus }),
+                        jsx('button', {
+                          type: 'button', className: primaryBtnCls,
+                          onClick: () =>
+                            act(async () => {
+                              const r = await post('/send', {
+                                contact: sendTo, message: sendBody,
+                                attachments: staged.map(s => s.path)
+                              })
+                              setSendStatus(r.status)
+                              setSendBody('')
+                              setStaged([])
+                            }),
+                          children: 'Send'
+                        })
+                      ]
                     })
                   ]
                 })

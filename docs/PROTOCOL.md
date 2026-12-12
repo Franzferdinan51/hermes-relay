@@ -204,6 +204,84 @@ selection (§7), until a valid receipt arrives. Accept notifications
 (§5.2) retry the same way. Retries are unbounded in v1; the queue is
 the sender's local problem and never visible to the network.
 
+### 5.5 Attachments — blob endpoints
+
+A message MAY name attachments. The bytes never travel inside the
+envelope JSON; they move as streamed ciphertext blobs, pushed by the
+sender before the envelope (store-and-forward, like messages — the
+receiver never fetches).
+
+**Envelope extension.** The message payload (§5.3) gains an optional
+`attachments` field — a list of metadata objects:
+
+```json
+{"id": "<uuid hex>", "name": "clip.mp4", "mime": "video/mp4",
+ "size": 61234567, "sha256": "<hex sha256 of the PLAINTEXT>",
+ "blob": "<hex sha256 of the CIPHERTEXT>",
+ "ct_size": 61239876,
+ "key": {"kem_ct": "...", "ct": "..."}}
+```
+
+`key` is the per-attachment random data key, hybrid-wrapped to the
+recipient with the §3 construction (`encrypt_for`). The metadata
+rides inside the signed, encrypted payload, so it is as
+tamper-evident as the body. The attachment bytes are encrypted with
+that data key as a chunked SecretBox stream: a 24-byte base nonce,
+then frames of `[4-byte BE length][frame ciphertext]`, each frame
+covering up to 1 MiB of plaintext with the base nonce XORed by the
+frame index in its last 8 bytes. Neither side ever holds a whole
+file in memory.
+
+**`POST /v1/blob-check`** — body is a blob ticket (below) as JSON.
+Returns `200 {"have": true|false}` when the ticket verifies and the
+sender is an accepted, unblocked contact; every failure is the
+generic `202`. Lets a sender skip re-pushing a blob the receiver
+already holds.
+
+**`POST /v1/blob`** — the ticket travels as JSON in the
+`X-Relay-Ticket` header (base64url); the body is the raw ciphertext
+stream (never base64, never JSON). A ticket is:
+
+```json
+{"v": 1, "type": "blob", "from": "<sender sign_pub>",
+ "blob": "<hex sha256 of the ciphertext>", "size": <ct bytes>,
+ "ts": ..., "sig": "...", "pq_sig": "..."}
+```
+
+dual-signed over the ticket object, valid for 900 s. Receiver
+behavior, in order: rate-limit → ticket verifies, sender is an
+accepted, unblocked contact, declared `Content-Length` equals the
+ticket's `size` → the declared size is refused against the
+receiver's ciphertext cap **before a single body byte is read** →
+the body is streamed to disk under a hard limit derived from the
+declared size (the stream aborts and the partial file is discarded
+the moment it overruns) → the stored bytes are re-hashed and
+discarded unless they match the ticket's `blob` id. Success is
+`200 {"ok": true, "blob": "<id>"}`; every failure is the same
+generic `202` as §5.3, so an unauthorized pusher learns nothing.
+
+**Caps.** Two account settings bound attachments, enforced on both
+sides: `max_attachment_mb` (per file, default **500 MB**) and
+`max_message_attachments_mb` (per message, default **1 GB**). The
+sender refuses an oversize attachment before encrypting or sending
+a single byte; the receiver refuses a pushed blob whose declared
+size exceeds its own cap before reading it, and skips (never drops
+the message over) envelope entries that exceed its caps.
+
+**Storage & GC.** Blobs rest only as ciphertext, in
+`<home>/blobs/<sha256(ciphertext)>` — content-addressed, so pushes
+are idempotent and the address is self-certifying. A blob becomes
+*referenced* when a delivered envelope names it. Unreferenced blobs
+older than a 24-hour grace period are garbage-collected by the
+daemon; referenced blobs are never collected. On read, decrypted
+bytes MUST hash to the payload's `sha256`; a mismatch marks the
+attachment corrupt and the bytes are never presented as the file.
+
+**Compatibility.** This is a v1 extension under the §10 rule:
+`attachments` is an unknown field to a peer that predates it, which
+MUST ignore it and show the text. Attachments are simply invisible
+to such a peer — the message is never dropped over them.
+
 ## 6. Blocking
 
 Blocking is a purely local state (a blocklist keyed by `sign_pub`); it
@@ -232,6 +310,11 @@ blocklist entry only; it does not recreate a contact.
 - Message bodies MUST NOT be stored in plaintext. Received messages
   are stored as their wire blob (`kem_ct`+`ct`); sent messages as a
   local AEAD ciphertext under a key held only in the keyfile.
+- Attachment bytes MUST NOT be stored in plaintext either: blobs
+  rest only as ciphertext, content-addressed by ciphertext hash
+  (§5.5). The sender's local manifest (attachment metadata with the
+  data key wrapped to *itself*) is stored in the same local AEAD
+  form as sent message bodies.
 - Private keys MUST live in a file with owner-only permissions
   (0600) — or an OS keychain of equivalent restriction.
 - Exports are the only sanctioned plaintext path, and are local-only,
@@ -247,8 +330,12 @@ send(address: string, path: string, payload: json) ->
     (http_like_status: int, body: json | None) | (None, None)  # unreachable
 ```
 
-and a receive side that hands parsed JSON objects to the same three
-handlers (`contact-request`, `contact-accept`, `message`). v1 ships
+and a receive side that hands parsed JSON objects to the same
+handlers (`contact-request`, `contact-accept`, `message`,
+`blob-check`). The blob body transfer (§5.5) is the one non-JSON
+flow: a transport must additionally move a raw byte stream under a
+signed ticket header, or attachments degrade to text-only over that
+transport. v1 ships
 one implementation: `host:port` → HTTP POST (the scheme registry in
 `hermes_relay/transport.py` maps address prefixes to transports).
 
@@ -267,7 +354,10 @@ BLE work is planned.
 and MUST reject invites, requests, accepts, and envelopes whose `v`
 does not match a version they implement. A future version that
 changes signature or KEM requirements MUST bump `v` — there is no
-negotiation and no downgrade path.
+negotiation and no downgrade path. Optional extensions that an old
+peer can safely ignore (the `attachments` payload field, §5.5) ride
+under the current `v` by this rule; anything an old peer could
+misread MUST NOT.
 
 ## 11. Sizes (for implementers)
 
@@ -279,6 +369,8 @@ negotiation and no downgrade path.
 | message envelope | body + ~7.8 KB overhead (KEM ct + ML-DSA sig inside) |
 | receipt | ~4.6 KB |
 | endpoint record (§12) | ~9 KB canonical JSON (chunked on the DHT) |
+| attachment blob (§5.5) | plaintext + 24 B header + 20 B per MiB frame (4 B length + 16 B MAC) |
+| blob ticket (§5.5) | ~4.6 KB (dual-signed, same shape as a receipt) |
 
 ## 12. Discovery — add-by-ID (Mainline DHT, BEP 44)
 

@@ -120,7 +120,8 @@ def decline_request(args, **kwargs):
 
 
 def send_message(args, **kwargs):
-    return _run(lambda c: c.send(args["contact"], args["message"]))
+    return _run(lambda c: c.send(args["contact"], args["message"],
+                                 attachments=args.get("attachments")))
 
 
 def inbox(args, **kwargs):
@@ -152,7 +153,10 @@ def update_settings(args, **kwargs):
         notify_platform=args.get("notify_platform"),
         notify_chat_id=args.get("notify_chat_id"),
         notify_user_id=args.get("notify_user_id"),
-        notify_targets=args.get("notify_targets")))
+        notify_targets=args.get("notify_targets"),
+        max_attachment_mb=args.get("max_attachment_mb"),
+        max_message_attachments_mb=args.get(
+            "max_message_attachments_mb")))
 
 
 HANDLERS = {

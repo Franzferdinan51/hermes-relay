@@ -8,29 +8,42 @@ All cryptography, contact state, and delivery logic lives here and in
 from __future__ import annotations
 
 import json
+import mimetypes
 import shutil
 import time
+import uuid
 from pathlib import Path
 
 import nacl.secret
 import nacl.utils
 
+from .blobs import BlobCorrupt, BlobError, BlobStore
 from .crypto import b64d, b64e, fingerprint_of, new_identity
 from .discovery import (card_relay_id, default_backend, identity_relay_id,
                         is_relay_id, normalize_relay_id, resolve_card)
 from .identity import (DBFILE, KEYFILE, addresses_of, data_home,
                        load_identity_at, load_keyfile_at, save_identity_at,
                        update_keyfile_at)
-from .protocol import (build_contact_accept, build_contact_request,
-                       build_message_envelope, card_addresses,
-                       delivery_addresses, make_invite, parse_invite,
-                       verify_receipt)
+from .protocol import (build_blob_ticket, build_contact_accept,
+                       build_contact_request, build_message_envelope,
+                       card_addresses, delivery_addresses, make_invite,
+                       parse_invite, verify_receipt)
 from .store import Store
-from .transport import send_first
+from .transport import deliver_blob, send_first
 
 
 class RelayError(Exception):
     pass
+
+
+# Attachment caps (docs/PROTOCOL.md §5.5). Defaults are generous —
+# files can be big — and both are account settings
+# (max_attachment_mb / max_message_attachments_mb) so a user on a
+# small disk can lower them. Enforcement is pre-transfer on the
+# sender and mid-stream on the receiver.
+DEFAULT_MAX_ATTACHMENT_MB = 500
+DEFAULT_MAX_MESSAGE_ATTACHMENTS_MB = 1024
+MAX_ATTACHMENTS_PER_MESSAGE = 100
 
 
 def normalize_notify_target(raw) -> dict | None:
@@ -120,6 +133,7 @@ class RelayClient:
         self.keyfile = load_keyfile_at(self.home)
         self.identity = load_identity_at(self.home)
         self.store = Store(self.home / DBFILE)
+        self.blobs = BlobStore(self.home)
         self._local_box = nacl.secret.SecretBox(b64d(self.keyfile["local_key"]))
         # Migrate any pre-fix plaintext queued intros to encrypted form.
         self.store.encrypt_legacy_pending_intros(self._local_box)
@@ -209,6 +223,11 @@ class RelayClient:
                 "discovery_interval_secs", 600),
             "notify": self.keyfile.get("notify", "on"),
             "notify_poll_secs": self.keyfile.get("notify_poll_secs", 30),
+            "max_attachment_mb": int(self.keyfile.get(
+                "max_attachment_mb", DEFAULT_MAX_ATTACHMENT_MB)),
+            "max_message_attachments_mb": int(self.keyfile.get(
+                "max_message_attachments_mb",
+                DEFAULT_MAX_MESSAGE_ATTACHMENTS_MB)),
             # The effective target list is the real setting; the legacy
             # single-origin fields mirror its first chat target so
             # older readers keep making sense.
@@ -222,12 +241,23 @@ class RelayClient:
             "home": str(self.home),
         }
 
+    def max_attachment_bytes(self) -> int:
+        return int(self.keyfile.get("max_attachment_mb",
+                                    DEFAULT_MAX_ATTACHMENT_MB)) \
+            * 1024 * 1024
+
+    def max_message_attachments_bytes(self) -> int:
+        return int(self.keyfile.get(
+            "max_message_attachments_mb",
+            DEFAULT_MAX_MESSAGE_ATTACHMENTS_MB)) * 1024 * 1024
+
     def update_settings(self, *, name=None, addresses=None, bind=None,
                         port=None, flush_interval_secs=None, discovery=None,
                         discovery_interval_secs=None, notify=None,
                         notify_poll_secs=None, notify_platform=None,
                         notify_chat_id=None, notify_user_id=None,
-                        notify_targets=None) -> dict:
+                        notify_targets=None, max_attachment_mb=None,
+                        max_message_attachments_mb=None) -> dict:
         fields = {}
         if name is not None:
             fields["name"] = name
@@ -255,6 +285,16 @@ class RelayClient:
             fields["notify"] = notify
         if notify_poll_secs is not None:
             fields["notify_poll_secs"] = max(10, int(notify_poll_secs))
+        if max_attachment_mb is not None:
+            if int(max_attachment_mb) < 1:
+                raise RelayError("max_attachment_mb must be at least 1")
+            fields["max_attachment_mb"] = int(max_attachment_mb)
+        if max_message_attachments_mb is not None:
+            if int(max_message_attachments_mb) < 1:
+                raise RelayError(
+                    "max_message_attachments_mb must be at least 1")
+            fields["max_message_attachments_mb"] = int(
+                max_message_attachments_mb)
         if notify_platform is not None:
             fields["notify_platform"] = str(notify_platform).strip()
         if notify_chat_id is not None:
@@ -628,50 +668,236 @@ class RelayClient:
         return self._local_box.decrypt(b64d(local_ct)).decode("utf-8")
 
     def _decrypt_in(self, msg: dict) -> str | None:
+        inner = self._open_in(msg)
+        return inner.get("body") if inner else None
+
+    def _open_in(self, msg: dict) -> dict | None:
+        """Decrypt a received message's inner payload (body +
+        attachment manifest). The daemon already dual-verified the
+        payload at ingress; this is the local read path."""
         if not msg.get("wire_ct") or not msg.get("peer_box"):
             return None
         try:
             blob = json.loads(msg["wire_ct"])
             raw = self.identity.decrypt_from(msg["peer_box"], blob)
             packet = json.loads(raw)
-            return packet["payload"]["body"]
+            return packet["payload"]
         except Exception:
             return None
 
-    def send(self, query: str, body: str) -> dict:
+    # -- attachments ---------------------------------------------------
+    def _prepare_attachment(self, path, contact: dict,
+                            my_card: dict) -> tuple[dict, dict]:
+        """Encrypt one local file into our blob store and build its
+        metadata twice over: the wire copy (data key hybrid-wrapped
+        to the recipient) for the envelope, and the local copy (same
+        key wrapped to ourselves) for our own thread view / export.
+        Returns (wire_meta, local_meta)."""
+        src = Path(path)
+        data_key = nacl.utils.random(32)
+        blob_id, size, sha, ct_size = self.blobs.put_encrypted_file(
+            src, data_key)
+        base = {
+            "id": uuid.uuid4().hex,
+            "name": src.name,
+            "mime": mimetypes.guess_type(str(src))[0]
+                    or "application/octet-stream",
+            "size": size,
+            "sha256": sha,
+            "blob": blob_id,
+            "ct_size": ct_size,
+        }
+        wire = {**base,
+                "key": self.identity.encrypt_for(contact, data_key)}
+        local = {**base,
+                 "key": self.identity.encrypt_for(my_card, data_key)}
+        return wire, local
+
+    def _manifest(self, msg: dict, inner: dict | None = None) -> list:
+        """A message's attachment metadata list. Outgoing: the local
+        manifest stored with the message. Incoming: read out of the
+        decrypted envelope payload."""
+        if msg["direction"] == "out":
+            try:
+                return json.loads(msg.get("attachments") or "[]")
+            except Exception:
+                return []
+        if inner is None:
+            inner = self._open_in(msg)
+        atts = (inner or {}).get("attachments")
+        return atts if isinstance(atts, list) else []
+
+    def _public_attachments(self, msg: dict,
+                            inner: dict | None = None) -> list:
+        """Attachment metadata as interfaces show it: name/mime/size/
+        hash plus a state — "ready" when the ciphertext blob is in
+        our store, "missing" when it never arrived (or was collected).
+        Corruption is only provable at decrypt time; opening a corrupt
+        attachment fails loudly (see decrypt_attachment_to)."""
+        out = []
+        for meta in self._manifest(msg, inner):
+            if not isinstance(meta, dict):
+                continue
+            out.append({
+                "id": meta.get("id"), "name": meta.get("name") or "file",
+                "mime": meta.get("mime") or "application/octet-stream",
+                "size": meta.get("size") or 0,
+                "sha256": meta.get("sha256") or "",
+                "state": "ready" if self.blobs.has(meta.get("blob", ""))
+                         else "missing",
+            })
+        return out
+
+    def _attachment_meta(self, msg: dict, att_id: str) -> dict:
+        for meta in self._manifest(msg):
+            if isinstance(meta, dict) and att_id in (
+                    meta.get("id"), meta.get("blob"), meta.get("name")):
+                return meta
+        raise RelayError(f"message {msg['id'][:8]} has no attachment "
+                         f"{att_id!r}")
+
+    def decrypt_attachment_to(self, msg_id: str, att_id: str,
+                              out_path) -> dict:
+        """Decrypt one attachment to *out_path*, streaming, verifying
+        the SHA-256 from the signed envelope. A mismatch (or a failed
+        frame MAC) raises RelayError and leaves NO file behind — a
+        corrupt attachment is marked by this failure, never silently
+        handed over."""
+        msg = self.store.get_message(msg_id)
+        if not msg:
+            raise RelayError(f"no message {msg_id!r}")
+        meta = self._attachment_meta(msg, att_id)
+        blob_id = meta.get("blob", "")
+        if not self.blobs.has(blob_id):
+            raise RelayError(
+                f"attachment {meta.get('name')!r} has not arrived "
+                "(its blob is not in the local store)")
+        wrap = meta.get("key") or {}
+        if msg["direction"] == "in":
+            data_key = self.identity.decrypt_from(msg["peer_box"], wrap)
+        else:
+            data_key = self.identity.decrypt_from(
+                self.identity.box_pub_b64, wrap)
+        try:
+            size, sha = self.blobs.decrypt_to(
+                blob_id, data_key, out_path,
+                expect_sha256=meta.get("sha256"))
+        except (BlobCorrupt, BlobError) as exc:
+            raise RelayError(str(exc)) from exc
+        return {"name": meta.get("name"), "mime": meta.get("mime"),
+                "size": size, "sha256": sha, "path": str(out_path)}
+
+    def get_attachment(self, msg_id: str, att_id: str) -> tuple:
+        """(name, mime, plaintext_bytes) for one attachment. For
+        large files prefer decrypt_attachment_to (streaming)."""
+        import tempfile
+        fd, tmp = tempfile.mkstemp(dir=self.home, prefix=".att-")
+        import os
+        os.close(fd)
+        try:
+            info = self.decrypt_attachment_to(msg_id, att_id, tmp)
+            return info["name"], info["mime"], Path(tmp).read_bytes()
+        finally:
+            try:
+                Path(tmp).unlink()
+            except OSError:
+                pass
+
+    def send(self, query: str, body: str, attachments=None) -> dict:
         contact = self.resolve(query)
         if contact["status"] != "accepted":
             raise RelayError(
                 f"{contact['display']} is not an accepted contact yet "
                 f"(status: {contact['status']})")
+        wire_metas, local_metas, prepared = [], [], []
+        if attachments:
+            paths = [Path(p) for p in attachments]
+            if len(paths) > MAX_ATTACHMENTS_PER_MESSAGE:
+                raise RelayError(
+                    f"too many attachments (max "
+                    f"{MAX_ATTACHMENTS_PER_MESSAGE} per message)")
+            # Caps are enforced BEFORE any encryption or transfer:
+            # an oversize send fails here, not halfway up the wire.
+            total = 0
+            for src in paths:
+                if not src.is_file():
+                    raise RelayError(f"attachment not found: {src}")
+                size = src.stat().st_size
+                if size > self.max_attachment_bytes():
+                    raise RelayError(
+                        f"attachment {src.name!r} is "
+                        f"{size // (1024 * 1024)} MB — over the "
+                        f"per-file cap of "
+                        f"{self.max_attachment_bytes() // (1024 * 1024)}"
+                        " MB (setting: max_attachment_mb)")
+                total += size
+                if total > self.max_message_attachments_bytes():
+                    cap_mb = self.max_message_attachments_bytes() \
+                        // (1024 * 1024)
+                    raise RelayError(
+                        "attachments total over the per-message cap "
+                        f"of {cap_mb} MB (setting: "
+                        "max_message_attachments_mb)")
+            my_card = self.identity.public_card(self.my_addresses)
+            for src in paths:
+                wire, local = self._prepare_attachment(
+                    src, contact, my_card)
+                wire_metas.append(wire)
+                local_metas.append(local)
+                prepared.append((wire["blob"], wire["ct_size"]))
         envelope, inner = build_message_envelope(
-            self.identity, contact, body)
+            self.identity, contact, body,
+            attachments=wire_metas or None)
         self.store.add_message(
             msg_id=inner["id"], peer=contact["sign_pub"],
             peer_box=contact["box_pub"], direction="out", ts=inner["ts"],
             status="queued",
             wire_ct=json.dumps({"kem_ct": envelope["kem_ct"],
                                 "ct": envelope["ct"]}),
-            local_ct=self._encrypt_local(body))
+            local_ct=self._encrypt_local(body),
+            attachments=local_metas or None)
+        for blob_id, ct_size in prepared:
+            self.store.add_blob(blob_id, ct_size, "out",
+                                peer=contact["sign_pub"],
+                                msg_id=inner["id"])
         status = "queued"
         targets = delivery_addresses(contact)
         if targets:
-            code, resp = send_first(targets, "/v1/message", envelope)
-            if code == 200 and resp and verify_receipt(
-                    resp.get("receipt") or {}, contact["sign_pub"],
-                    contact.get("mldsa_pub", ""), inner["id"]):
-                self.store.set_out_status(
-                    inner["id"], "delivered",
-                    receipt_sig=(resp["receipt"] or {}).get("sig"))
-                status = "delivered"
+            # Blobs go first; the envelope is only attempted once
+            # every blob is placed (or the peer provably predates
+            # blob support — then the text still goes, alone).
+            blobs_ok = True
+            for blob_id, ct_size in prepared:
+                ticket = build_blob_ticket(self.identity, blob_id,
+                                           ct_size)
+                if deliver_blob(targets, ticket,
+                                self.blobs.path(blob_id),
+                                ct_size) == "retry":
+                    blobs_ok = False
+                    break
+            if blobs_ok:
+                code, resp = send_first(targets, "/v1/message", envelope)
+                if code == 200 and resp and verify_receipt(
+                        resp.get("receipt") or {}, contact["sign_pub"],
+                        contact.get("mldsa_pub", ""), inner["id"]):
+                    self.store.set_out_status(
+                        inner["id"], "delivered",
+                        receipt_sig=(resp["receipt"] or {}).get("sig"))
+                    status = "delivered"
         return {"id": inner["id"], "to": contact["display"],
                 "status": status, "ts": inner["ts"],
-                "tried": targets}
+                "tried": targets,
+                "attachments": [
+                    {"name": m["name"], "mime": m["mime"],
+                     "size": m["size"], "sha256": m["sha256"]}
+                    for m in wire_metas]}
 
     def _present(self, msg: dict) -> dict:
         contact = self.store.get_contact(msg["peer"])
+        inner = None
         if msg["direction"] == "in":
-            body = self._decrypt_in(msg)
+            inner = self._open_in(msg)
+            body = inner.get("body") if inner else None
             name = (contact or {}).get("label") or (contact or {}).get("name") \
                 or msg["peer"][:12]
         else:
@@ -684,6 +910,7 @@ class RelayClient:
             "direction": msg["direction"], "ts": msg["ts"],
             "status": msg["status"], "body": body,
             "receipt_sig": msg.get("receipt_sig"),
+            "attachments": self._public_attachments(msg, inner),
         }
 
     def inbox(self, limit: int = 50, mark_read: bool = True):
@@ -715,6 +942,10 @@ class RelayClient:
         presented["unread"] = presented.get("status") == "unread"
         body = presented.get("body") or ""
         presented["preview"] = body[:140]
+        if not body and presented.get("attachments"):
+            names = ", ".join(a["name"]
+                              for a in presented["attachments"][:3])
+            presented["preview"] = f"📎 {names}"
         return presented
 
     def inbox_view(self, limit: int = 100):
@@ -753,7 +984,8 @@ class RelayClient:
     # ------------------------------------------------------------------
     # export
     # ------------------------------------------------------------------
-    def export(self, fmt: str = "json", query: str | None = None):
+    def export(self, fmt: str = "json", query: str | None = None,
+               attachments_dir=None):
         info = self.account_info()
         contacts = self.store.list_contacts()
         chats: dict[str, list] = {}
@@ -764,6 +996,33 @@ class RelayClient:
                     for m in self.store.list_messages(peer=peer, limit=10000)]
             if msgs:
                 chats[peer] = msgs
+        if attachments_dir:
+            # The one sanctioned plaintext path for attachments, like
+            # the export itself: user-initiated, local-only. Files land
+            # in <dir>/<peer>/<msgid>-<name>, hash-verified on the way
+            # out (decrypt_attachment_to refuses corrupt bytes).
+            root = Path(attachments_dir)
+            by_peer = {c["sign_pub"]: c for c in contacts}
+            for peer, msgs in chats.items():
+                title = (by_peer.get(peer, {}).get("display")
+                         or peer[:12])
+                safe_peer = "".join(
+                    ch if ch.isalnum() or ch in " ._-" else "_"
+                    for ch in title)
+                for m in msgs:
+                    for att in m.get("attachments") or []:
+                        if att["state"] != "ready":
+                            continue
+                        safe_name = Path(att["name"]).name or "file"
+                        out = root / safe_peer / \
+                            f"{m['id'][:8]}-{safe_name}"
+                        out.parent.mkdir(parents=True, exist_ok=True)
+                        try:
+                            self.decrypt_attachment_to(
+                                m["id"], att["id"], out)
+                            att["local_file"] = str(out)
+                        except RelayError as exc:
+                            att["export_error"] = str(exc)
         data = {
             "exported_at": time.time(),
             "account": {k: info[k] for k in
@@ -793,5 +1052,13 @@ class RelayClient:
                                      time.localtime(m["ts"]))
                 who = "me" if m["direction"] == "out" else title
                 lines.append(f"[{when}] {who}: {m['body']}")
+                for att in m.get("attachments") or []:
+                    note = f"    📎 {att['name']} ({att['mime']}, " \
+                           f"{att['size']} bytes)"
+                    if att.get("local_file"):
+                        note += f" -> {att['local_file']}"
+                    elif att["state"] != "ready":
+                        note += " [not downloaded]"
+                    lines.append(note)
             lines.append("")
         return "\n".join(lines)

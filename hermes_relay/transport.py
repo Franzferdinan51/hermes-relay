@@ -20,9 +20,11 @@ local store-and-forward, but the seam is in the same place.
 
 from __future__ import annotations
 
+import http.client
 import json
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Protocol
 
 
@@ -109,3 +111,81 @@ def send_first(addresses, path: str, payload: dict,
         if status is not None:
             return status, body
     return None, None
+
+
+# ---------------------------------------------------------------------------
+# Attachment blob transfer (§5.5): raw streamed bodies, never JSON.
+# The ticket rides in a header; the body is the ciphertext file itself,
+# streamed from disk in blocks — a 500 MB video is never in memory and
+# never base64'd.
+# ---------------------------------------------------------------------------
+
+def _host_port(address: str) -> tuple[str, int]:
+    if address.startswith("http:"):
+        address = address.split(":", 1)[1].lstrip("/")
+    host, _, port = address.rpartition(":")
+    return host, int(port or 80)
+
+
+def send_blob(address: str, ticket: dict, blob_path, size: int,
+              timeout: float = 300.0) -> tuple[int | None, dict | None]:
+    """Stream the ciphertext file at *blob_path* to POST /v1/blob on
+    one peer address, authorized by the dual-signed *ticket*.
+    Returns (status, parsed_body) like :func:`send`."""
+    from .crypto import b64e, canonical_json
+    host, port = _host_port(address)
+    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        with open(blob_path, "rb") as fin:
+            conn.putrequest("POST", "/v1/blob")
+            conn.putheader("Content-Type", "application/octet-stream")
+            conn.putheader("Content-Length", str(size))
+            conn.putheader("X-Relay-Ticket",
+                           b64e(canonical_json(ticket)))
+            conn.endheaders()
+            while True:
+                chunk = fin.read(1 << 18)
+                if not chunk:
+                    break
+                conn.send(chunk)
+        resp = conn.getresponse()
+        raw = resp.read()
+        try:
+            return resp.status, (json.loads(raw) if raw else None)
+        except Exception:
+            return resp.status, None
+    except Exception:
+        return None, None  # offline — caller queues
+    finally:
+        conn.close()
+
+
+def deliver_blob(addresses, ticket: dict, blob_path, size: int,
+                 timeout: float = 300.0) -> str:
+    """Push one blob to a peer, store-and-forward style.
+
+    Returns ``"ok"`` (the peer has the blob — it either already stored
+    it, per the signed /v1/blob-check, or accepted the upload),
+    ``"retry"`` (nobody answered; queue and try again later), or
+    ``"unsupported"`` (a peer answered but predates blob support —
+    its daemon 404s the check; the caller should still send the text
+    envelope, whose attachments that peer will simply not show)."""
+    for address in addresses or []:
+        if not address:
+            continue
+        status, body = send(address, "/v1/blob-check", ticket,
+                            timeout=15.0)
+        if status is None:
+            continue  # unreachable — try the next candidate
+        if status == 404:
+            return "unsupported"
+        if status != 200 or not isinstance(body, dict):
+            continue  # answered but refused (202) — no upload to a
+            # daemon that won't authorize it; another address may differ
+        if body.get("have"):
+            return "ok"
+        up_status, _ = send_blob(address, ticket, blob_path, size,
+                                 timeout=timeout)
+        if up_status == 200:
+            return "ok"
+    return "retry"

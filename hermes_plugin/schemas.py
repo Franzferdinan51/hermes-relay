@@ -119,8 +119,12 @@ SEND_MESSAGE = _schema(
     "hermes-relay contacts (address them by name, label, or "
     "fingerprint). Use this when the user asks to tell/message a person "
     "something via their agent. If the peer is offline the message is "
-    "queued and delivered automatically later.",
-    {"contact": _STR, "message": _STR}, ["contact", "message"])
+    "queued and delivered automatically later. attachments are local "
+    "file paths on this machine (images, videos, any files) — streamed "
+    "and encrypted like the text.",
+    {"contact": _STR, "message": _STR,
+     "attachments": {"type": "array", "items": _STR}},
+    ["contact", "message"])
 
 INBOX = _schema(
     "relay_inbox",
@@ -184,7 +188,9 @@ UPDATE_SETTINGS = _schema(
      "notify_targets": _NOTIFY_TARGETS,
      "notify_platform": _STR,
      "notify_chat_id": _STR,
-     "notify_user_id": _STR})
+     "notify_user_id": _STR,
+     "max_attachment_mb": {"type": "integer"},
+     "max_message_attachments_mb": {"type": "integer"}})
 
 ALL = [
     ACCOUNT_INFO, MY_INVITE, ADD_CONTACT, LIST_CONTACTS, CONTACT_INFO,

@@ -9,11 +9,16 @@ CLI, the MCP server, and the daemon's own local API.
 # No ``from __future__ import annotations``: pydantic models must resolve
 # their field types however this file is imported.
 import os
+import tempfile
+import urllib.parse
+import uuid
 from pathlib import Path
 from typing import Any, List, Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
+from starlette.background import BackgroundTask
 
 router = APIRouter()
 
@@ -54,6 +59,7 @@ def _call(fn, *args, **kwargs):
 class SendBody(BaseModel):
     contact: str
     message: str
+    attachments: Optional[List[str]] = None
 
 
 class AddBody(BaseModel):
@@ -93,6 +99,8 @@ class SettingsBody(BaseModel):
     notify: Optional[str] = None
     notify_poll_secs: Optional[int] = None
     notify_targets: Optional[List[Any]] = None
+    max_attachment_mb: Optional[int] = None
+    max_message_attachments_mb: Optional[int] = None
 
 
 class DeleteBody(BaseModel):
@@ -137,7 +145,67 @@ def thread_read(body: TargetBody) -> dict:
 
 @router.post("/send")
 def send(body: SendBody) -> dict:
-    return _call(_client().send, body.contact, body.message)
+    client = _client()
+    result = _call(client.send, body.contact, body.message,
+                   attachments=body.attachments)
+    # Staged uploads are single-use: once the send has encrypted them
+    # into the blob store, the plaintext staging copies go away.
+    staging = Path(client.home) / "staging"
+    for path in body.attachments or []:
+        try:
+            candidate = Path(path)
+            if candidate.parent == staging:
+                candidate.unlink()
+        except OSError:
+            pass
+    return result
+
+
+@router.post("/attachments/stage")
+async def stage_attachment(request: Request) -> dict:
+    """Receive one file from the desktop composer (raw body, streamed
+    to disk — never buffered whole) into the account's staging dir.
+    The returned path is what /send takes as an attachment; the relay
+    client encrypts it from there. The filename arrives in the
+    X-Relay-Filename header (URL-encoded)."""
+    client = _client()
+    raw_name = request.headers.get("x-relay-filename") or "file"
+    name = Path(urllib.parse.unquote(raw_name)).name or "file"
+    staging = Path(client.home) / "staging"
+    staging.mkdir(parents=True, exist_ok=True)
+    dest = staging / f"{uuid.uuid4().hex}-{name}"
+    size = 0
+    with open(dest, "wb") as out:
+        async for chunk in request.stream():
+            out.write(chunk)
+            size += len(chunk)
+    return {"path": str(dest), "name": name, "size": size}
+
+
+@router.get("/attachment/{msg_id}/{att_id}")
+def attachment(msg_id: str, att_id: str):
+    """Serve one attachment decrypted, through this gateway-
+    authenticated route — the same trust path as message bodies.
+    Decryption streams to a temp file (hash-verified by the client);
+    the temp file is unlinked once the response completes."""
+    client = _client()
+    fd, tmp = tempfile.mkstemp(dir=client.home, prefix=".view-")
+    os.close(fd)
+    try:
+        info = _call(client.decrypt_attachment_to, msg_id, att_id, tmp)
+    except Exception:
+        try:
+            Path(tmp).unlink()
+        except OSError:
+            pass
+        raise
+    return FileResponse(
+        tmp, media_type=info["mime"] or "application/octet-stream",
+        headers={"Content-Disposition":
+                 f"inline; filename*=UTF-8''"
+                 f"{urllib.parse.quote(info['name'] or 'file')}"},
+        background=BackgroundTask(lambda: Path(tmp).unlink(
+            missing_ok=True)))
 
 
 @router.post("/add")
@@ -196,7 +264,9 @@ def settings(body: SettingsBody) -> dict:
                  flush_interval_secs=body.flush_interval_secs,
                  notify=body.notify,
                  notify_poll_secs=body.notify_poll_secs,
-                 notify_targets=body.notify_targets)
+                 notify_targets=body.notify_targets,
+                 max_attachment_mb=body.max_attachment_mb,
+                 max_message_attachments_mb=body.max_message_attachments_mb)
 
 
 @router.get("/export")

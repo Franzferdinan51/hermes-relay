@@ -162,14 +162,25 @@ def verify_contact_accept(acc: dict) -> bool:
 
 def build_message_envelope(identity: Identity, peer_card: dict,
                            body: str, msg_id: str | None = None,
-                           ts: float | None = None) -> tuple[dict, dict]:
-    """Returns (envelope_to_send, inner_payload)."""
+                           ts: float | None = None,
+                           attachments: list | None = None
+                           ) -> tuple[dict, dict]:
+    """Returns (envelope_to_send, inner_payload).
+
+    *attachments* is a list of attachment metadata dicts (see
+    docs/PROTOCOL.md §5.5): {id, name, mime, size, sha256, blob,
+    ct_size, key}. They ride INSIDE the signed, encrypted payload —
+    so the metadata (including the plaintext SHA-256) is as
+    tamper-evident as the body, and a peer that predates attachments
+    simply ignores the field and shows the text (§10)."""
     inner = {
         "id": msg_id or uuid.uuid4().hex,
         "ts": ts if ts is not None else time.time(),
         "body": body,
         "from_name": identity.name,
     }
+    if attachments:
+        inner["attachments"] = attachments
     packet = {"payload": inner}
     packet.update(identity.sign_dual(inner))
     envelope = {
@@ -200,6 +211,61 @@ def open_message_envelope(identity: Identity, envelope: dict,
         return inner
     except Exception:
         return None
+
+
+# --------------------------------------------------------------------------
+# Attachment blob tickets (§5.5). A blob push is authorized by a small
+# dual-signed ticket naming the blob's content address (SHA-256 of the
+# ciphertext) and its exact ciphertext size. The ticket travels in a
+# header (the body is the raw ciphertext stream, never JSON), and the
+# same ticket object is what /v1/blob-check takes as its JSON body.
+# --------------------------------------------------------------------------
+
+BLOB_TICKET_WINDOW = 900.0  # seconds of clock skew a ticket tolerates
+
+
+def build_blob_ticket(identity: Identity, blob_id: str,
+                      size: int, ts: float | None = None) -> dict:
+    ticket = {
+        "v": PROTOCOL_VERSION,
+        "type": "blob",
+        "from": identity.sign_pub_b64,
+        "blob": blob_id,
+        "size": int(size),
+        "ts": ts if ts is not None else time.time(),
+    }
+    ticket.update(identity.sign_dual(ticket))
+    return ticket
+
+
+def verify_blob_ticket(ticket: dict, sender_card: dict,
+                       now: float | None = None) -> bool:
+    """Both signature halves, right shape, fresh timestamp. The
+    caller additionally checks the ticket's ``from`` against the
+    sender card it looked up (and that the sender is an accepted,
+    unblocked contact)."""
+    try:
+        if ticket.get("v") != PROTOCOL_VERSION \
+                or ticket.get("type") != "blob":
+            return False
+        if ticket.get("from") != sender_card.get("sign_pub"):
+            return False
+        blob = ticket.get("blob") or ""
+        if len(blob) != 64 or any(c not in "0123456789abcdef"
+                                  for c in blob):
+            return False
+        if not isinstance(ticket.get("size"), int) \
+                or ticket["size"] < 0:
+            return False
+        ts = float(ticket.get("ts") or 0)
+        if abs((now if now is not None else time.time()) - ts) \
+                > BLOB_TICKET_WINDOW:
+            return False
+        return verify_dual(ticket["from"],
+                           sender_card.get("mldsa_pub", ""), ticket,
+                           ticket.get("sig", ""), ticket.get("pq_sig", ""))
+    except Exception:
+        return False
 
 
 def build_receipt(identity: Identity, msg_id: str) -> dict:

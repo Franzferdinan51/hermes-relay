@@ -15,8 +15,11 @@ Contact lifecycle:
 
 from __future__ import annotations
 
+import functools
+import inspect
 import json
 import sqlite3
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -85,6 +88,14 @@ CREATE TABLE IF NOT EXISTS pending_lookups (
     created_at REAL NOT NULL,
     UNIQUE(kind, target)
 );
+CREATE TABLE IF NOT EXISTS blobs (
+    blob_id    TEXT PRIMARY KEY,        -- sha256(ciphertext) hex
+    msg_id     TEXT,                    -- referencing message; NULL = orphan (GC-eligible)
+    peer       TEXT,                    -- sender (in) / recipient (out) sign_pub
+    direction  TEXT NOT NULL,           -- 'in' | 'out'
+    size       INTEGER NOT NULL DEFAULT 0,  -- ciphertext bytes on disk (0 = referenced, not arrived)
+    created_at REAL NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_messages_peer ON messages(peer, ts);
 """
 
@@ -93,8 +104,14 @@ class Store:
     def __init__(self, db_path: Path):
         self.db_path = Path(db_path)
         # The daemon serves requests on handler threads while its flush
-        # thread writes; sqlite's serialized mode + this lock keep the
-        # shared connection safe.
+        # thread writes, all through this ONE connection. Serialized
+        # sqlite alone does not make that safe: one thread's commit can
+        # finalize another thread's in-flight statement (surfacing as
+        # InterfaceError: bad parameter or other API misuse) or strand
+        # its transaction holding the write lock. Every public method
+        # is therefore serialized on this RLock (see the loop after the
+        # class) — the lock the comment below always claimed existed.
+        self._lock = threading.RLock()
         self.conn = sqlite3.connect(str(self.db_path),
                                     check_same_thread=False, timeout=30.0)
         self.conn.row_factory = sqlite3.Row
@@ -105,6 +122,18 @@ class Store:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA busy_timeout=30000")
         self.conn.executescript(SCHEMA)
+        # Column migrations for DBs created before the column existed
+        # (CREATE TABLE IF NOT EXISTS never alters an existing table).
+        cols = {row[1] for row in
+                self.conn.execute("PRAGMA table_info(messages)")}
+        if "attachments" not in cols:
+            # Outgoing messages only: the LOCAL attachment manifest
+            # (metas with self-wrapped data keys). Never transmitted —
+            # the wire copy of the manifest rides inside the encrypted
+            # envelope payload. Incoming manifests are read back out
+            # of the stored wire ciphertext, so they need no column.
+            self.conn.execute(
+                "ALTER TABLE messages ADD COLUMN attachments TEXT")
         self.conn.commit()
 
     def close(self):
@@ -482,17 +511,25 @@ class Store:
 
     def add_message(self, *, msg_id, peer, direction, ts, status,
                     wire_ct=None, local_ct=None, receipt_sig=None,
-                    peer_box=None) -> bool:
+                    peer_box=None, attachments=None) -> bool:
         try:
             self.conn.execute(
                 "INSERT INTO messages(id, peer, peer_box, direction, wire_ct,"
-                " local_ct, ts, status, receipt_sig)"
-                " VALUES (?,?,?,?,?,?,?,?,?)",
+                " local_ct, ts, status, receipt_sig, attachments)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?)",
                 (msg_id, peer, peer_box, direction, wire_ct, local_ct, ts,
-                 status, receipt_sig))
+                 status, receipt_sig,
+                 json.dumps(attachments) if attachments else None))
             self.conn.commit()
             return True
         except sqlite3.IntegrityError:
+            # Roll back: the failed INSERT leaves the implicit
+            # transaction OPEN, and on the daemon's shared connection
+            # that strands the write lock — every other connection
+            # then blocks until its busy timeout ("database is
+            # locked"). This was the suite's long-standing "flake":
+            # any redelivered message could wedge the store.
+            self.conn.rollback()
             return False  # duplicate id — already have it (replay guard)
 
     def get_message(self, msg_id: str):
@@ -554,3 +591,80 @@ class Store:
             "UPDATE messages SET status=?, receipt_sig=COALESCE(?, receipt_sig)"
             " WHERE id=?", (status, receipt_sig, msg_id))
         self.conn.commit()
+
+    # ------------------------------------------------------------------
+    # attachment blob references — the ciphertext FILES live in
+    # <home>/blobs/ (see blobs.py); this table is the bookkeeping that
+    # ties files to messages and drives garbage collection. A blob
+    # with msg_id NULL is an orphan: pushed but never referenced by a
+    # delivered envelope. Orphans older than the grace period are
+    # collected by the daemon; referenced blobs live as long as the
+    # account does.
+    # ------------------------------------------------------------------
+    def add_blob(self, blob_id: str, size: int, direction: str,
+                 peer: str | None = None, msg_id: str | None = None):
+        self.conn.execute(
+            "INSERT INTO blobs(blob_id, msg_id, peer, direction, size,"
+            " created_at) VALUES (?,?,?,?,?,?)"
+            " ON CONFLICT(blob_id) DO UPDATE SET"
+            " size=excluded.size,"
+            " msg_id=COALESCE(excluded.msg_id, blobs.msg_id),"
+            " peer=COALESCE(excluded.peer, blobs.peer)",
+            (blob_id, msg_id, peer, direction, int(size), time.time()))
+        self.conn.commit()
+
+    def reference_blob(self, blob_id: str, msg_id: str,
+                       peer: str | None = None):
+        """Mark *blob_id* as referenced by message *msg_id* (a
+        delivered envelope named it). The blob bytes may not have
+        arrived yet — the row is created with size 0 and completed by
+        add_blob when the push lands."""
+        self.conn.execute(
+            "INSERT INTO blobs(blob_id, msg_id, peer, direction, size,"
+            " created_at) VALUES (?,?,?,'in',0,?)"
+            " ON CONFLICT(blob_id) DO UPDATE SET"
+            " msg_id=excluded.msg_id,"
+            " peer=COALESCE(excluded.peer, blobs.peer)",
+            (blob_id, msg_id, peer, time.time()))
+        self.conn.commit()
+
+    def get_blob(self, blob_id: str):
+        row = self.conn.execute(
+            "SELECT * FROM blobs WHERE blob_id=?", (blob_id,)).fetchone()
+        return dict(row) if row else None
+
+    def blobs_for_message(self, msg_id: str):
+        return [dict(r) for r in self.conn.execute(
+            "SELECT * FROM blobs WHERE msg_id=? ORDER BY created_at",
+            (msg_id,))]
+
+    def delete_blob(self, blob_id: str) -> bool:
+        cur = self.conn.execute(
+            "DELETE FROM blobs WHERE blob_id=?", (blob_id,))
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def gc_orphan_blobs(self, older_than: float):
+        """Blob ids eligible for garbage collection: unreferenced
+        (no delivered envelope ever named them) and older than the
+        grace cutoff *older_than* (an epoch timestamp)."""
+        return [r[0] for r in self.conn.execute(
+            "SELECT blob_id FROM blobs WHERE msg_id IS NULL"
+            " AND created_at < ?", (older_than,))]
+
+
+def _serialized(fn):
+    """Run a Store method under the store's RLock, so two threads
+    sharing the connection can never interleave statements (see
+    Store.__init__). RLock: methods may call sibling methods."""
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return fn(self, *args, **kwargs)
+    return wrapper
+
+
+for _name, _fn in list(vars(Store).items()):
+    if inspect.isfunction(_fn) and not _name.startswith("_"):
+        setattr(Store, _name, _serialized(_fn))
+del _name, _fn

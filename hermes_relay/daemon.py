@@ -9,6 +9,12 @@ Endpoints (POST, JSON):
                          contact. Success returns a signed delivery receipt.
                          Every failure returns the same generic 202 with no
                          receipt, so blocked/unknown senders learn nothing.
+  /v1/blob-check       — signed; {"have": bool} for a content-addressed
+                         attachment blob (lets senders skip re-pushing).
+  /v1/blob             — raw streamed ciphertext body under a dual-signed
+                         ticket header; accepted contacts only; the
+                         receiver's size cap is enforced DURING the
+                         stream and partial blobs are discarded.
   GET /health          — {"ok": true, "v": 1}; reveals nothing else.
 
 A background thread flushes the local outbox (store-and-forward): queued
@@ -29,6 +35,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import socket
 import threading
 import time
 from collections import defaultdict, deque
@@ -36,24 +43,54 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from . import PROTOCOL_VERSION
+from .blobs import BlobStore, BlobTooLarge, ct_cap_for
+from .crypto import b64d
 from .discovery import (NullDiscovery, build_endpoint_record,
                         default_backend, resolve_card)
 from .identity import DBFILE, load_identity_at, load_keyfile_at
-from .protocol import (build_contact_accept, build_contact_request,
-                       build_receipt, card_addresses, delivery_addresses,
-                       open_message_envelope, verify_contact_accept,
-                       verify_contact_request, verify_receipt)
+from .protocol import (build_blob_ticket, build_contact_accept,
+                       build_contact_request, build_receipt,
+                       card_addresses, delivery_addresses,
+                       open_message_envelope, verify_blob_ticket,
+                       verify_contact_accept, verify_contact_request,
+                       verify_receipt)
 from .store import Store
-from .transport import send_first
+from .transport import deliver_blob, send_first
 
 GENERIC_OK = {"status": "accepted"}       # deliberately uninformative
 # Per-source-IP rate limits (per minute), checked BEFORE any signature
 # verification so unauthenticated callers can't force expensive crypto.
-RATE_LIMITS = {"contact-request": 10, "contact-accept": 10, "message": 120}
+RATE_LIMITS = {"contact-request": 10, "contact-accept": 10, "message": 120,
+               "blob": 30, "blob-check": 60}
 RATE_WINDOW = 60.0
 RATE_STATE_CAP = 4096                      # bound limiter memory
 MAX_PENDING_REQUESTS = 200
 FLUSH_INTERVAL = 20.0
+# Unreferenced blobs (pushed, but no delivered envelope ever named
+# them) are collected once they're this old. Referenced blobs — and
+# blobs still plausibly in flight to a slow peer — are never touched.
+BLOB_GC_GRACE_SECS = 24 * 3600
+BLOB_GC_INTERVAL_SECS = 3600
+
+
+class _BoundedReader:
+    """A read(n) shim over a request body that stops at exactly
+    *length* bytes: the blob receiver never reads past the declared
+    Content-Length, and a stream that ends early yields a short read
+    (the content-hash check then discards it)."""
+
+    def __init__(self, raw, length: int):
+        self._raw = raw
+        self._left = length
+
+    def read(self, n: int = -1) -> bytes:
+        if self._left <= 0:
+            return b""
+        if n is None or n < 0 or n > self._left:
+            n = self._left
+        data = self._raw.read(n)
+        self._left -= len(data)
+        return data
 
 
 class RelayDaemon:
@@ -76,6 +113,20 @@ class RelayDaemon:
                 pass
         self.host = host if host is not None else keyfile.get("bind", "127.0.0.1")
         self.port = port if port is not None else int(keyfile.get("port", 8799))
+        # Attachment caps (§5.5): settings on this account, read at
+        # startup like bind/port. The ciphertext cap derived from the
+        # per-file plaintext cap is what the blob endpoint enforces
+        # mid-stream.
+        from .client import (DEFAULT_MAX_ATTACHMENT_MB,
+                             DEFAULT_MAX_MESSAGE_ATTACHMENTS_MB)
+        self.max_attachment_bytes = int(keyfile.get(
+            "max_attachment_mb", DEFAULT_MAX_ATTACHMENT_MB)) * 1024 * 1024
+        self.max_message_attachments_bytes = int(keyfile.get(
+            "max_message_attachments_mb",
+            DEFAULT_MAX_MESSAGE_ATTACHMENTS_MB)) * 1024 * 1024
+        self._blob_ct_cap = ct_cap_for(self.max_attachment_bytes)
+        self.blobs = BlobStore(self.home)
+        self._last_gc = 0.0
         self.flush_interval = flush_interval if flush_interval is not None \
             else float(keyfile.get("flush_interval_secs", FLUSH_INTERVAL))
         # Add-by-ID discovery: publish our endpoint record to the DHT
@@ -226,8 +277,101 @@ class RelayDaemon:
             wire_ct=json.dumps({"kem_ct": obj.get("kem_ct"),
                                 "ct": obj.get("ct")}),
             peer_box=contact["box_pub"])
+        if is_new:
+            self._reference_attachments(inner, sender)
         receipt = build_receipt(self.identity, inner["id"])
         return 200, {"receipt": receipt}
+
+    def _reference_attachments(self, inner: dict, sender: str):
+        """Tie the blobs a delivered envelope names to that message,
+        so the GC never collects them and the read path can find
+        them. Malformed or over-OUR-cap entries are skipped (the
+        text still lands — a peer's attachment policy is never a
+        reason to drop their words); skipped blobs stay unreferenced
+        and are collected after the grace period."""
+        atts = inner.get("attachments")
+        if not isinstance(atts, list):
+            return
+        total = 0
+        for meta in atts:
+            if not isinstance(meta, dict):
+                continue
+            blob_id = meta.get("blob") or ""
+            size = meta.get("size")
+            if len(blob_id) != 64 or any(
+                    c not in "0123456789abcdef" for c in blob_id):
+                continue
+            if not isinstance(size, int) or size < 0 \
+                    or size > self.max_attachment_bytes:
+                continue
+            total += size
+            if total > self.max_message_attachments_bytes:
+                break
+            self.store.reference_blob(blob_id, inner["id"], peer=sender)
+
+    # ------------------------------------------------------------------
+    # attachment blobs (§5.5) — authorized by a dual-signed ticket,
+    # streamed, content-addressed. Every failure is the same generic
+    # 202 as the other peer endpoints: an unauthorized pusher learns
+    # nothing about why.
+    # ------------------------------------------------------------------
+    def _blob_sender(self, ticket: dict, source_ip: str):
+        """The accepted, unblocked contact a blob ticket speaks for,
+        or None (caller answers 202)."""
+        sender = (ticket or {}).get("from", "")
+        if not sender or self.store.is_blocked(sender):
+            return None
+        contact = self.store.get_contact(sender)
+        if not contact or contact["status"] != "accepted":
+            return None
+        if not verify_blob_ticket(ticket, contact):
+            return None
+        return contact
+
+    def handle_blob_check(self, obj: dict, source_ip: str = ""):
+        if not self._rate_ok(source_ip, "blob-check"):
+            return 202, GENERIC_OK
+        if not self._blob_sender(obj, source_ip):
+            return 202, GENERIC_OK
+        have = self.blobs.has(obj["blob"]) and \
+            self.blobs.size(obj["blob"]) == obj["size"]
+        return 200, {"have": have}
+
+    def handle_blob_stream(self, headers, rfile, source_ip: str = ""):
+        """POST /v1/blob: headers carry the ticket; the body is the
+        raw ciphertext, streamed to disk. The per-file cap is
+        enforced DURING the stream (BlobStore.put_stream aborts and
+        discards the partial file the moment it passes the cap), and
+        the stored bytes must hash to the ticket's content address —
+        a stream that lies about its size or content is discarded."""
+        if not self._rate_ok(source_ip, "blob"):
+            return 202, GENERIC_OK
+        try:
+            ticket = json.loads(b64d(headers.get("X-Relay-Ticket") or ""))
+            length = int(headers.get("Content-Length") or -1)
+        except Exception:
+            return 202, GENERIC_OK
+        contact = self._blob_sender(ticket, source_ip)
+        if contact is None or length < 0 or length != ticket["size"]:
+            return 202, GENERIC_OK
+        if length > self._blob_ct_cap:
+            # Refused before a single body byte is read (the handler
+            # closes the connection; the partial transfer dies with it).
+            return 202, GENERIC_OK
+        bounded = _BoundedReader(rfile, length)
+        try:
+            blob_id, total = self.blobs.put_stream(bounded, limit=length)
+        except BlobTooLarge:
+            return 202, GENERIC_OK
+        except Exception:
+            return 202, GENERIC_OK
+        if total != length or blob_id != ticket["blob"]:
+            # Content didn't match its signed content address.
+            self.blobs.delete(blob_id)
+            return 202, GENERIC_OK
+        self.store.add_blob(blob_id, total, "in",
+                            peer=ticket["from"])
+        return 200, {"ok": True, "blob": blob_id}
 
     # ------------------------------------------------------------------
     # outbox flush (store-and-forward)
@@ -322,7 +466,20 @@ class RelayDaemon:
             except Exception:
                 continue  # one bad lookup must not stall the flush loop
 
+    def _gc_blobs(self):
+        """Collect orphan blobs past their grace period (hourly at
+        most). Referenced blobs are never eligible — see Store."""
+        now = time.time()
+        if now - self._last_gc < BLOB_GC_INTERVAL_SECS:
+            return
+        self._last_gc = now
+        for blob_id in self.store.gc_orphan_blobs(
+                now - BLOB_GC_GRACE_SECS):
+            self.blobs.delete(blob_id)
+            self.store.delete_blob(blob_id)
+
     def flush_outbox_once(self) -> int:
+        self._gc_blobs()
         self._flush_pending_lookups()
         # Pending contact-accept notifications first (fire-and-forget: the
         # accept endpoint always answers 202, so any response = delivered).
@@ -361,6 +518,33 @@ class RelayDaemon:
             try:
                 blob = json.loads(msg["wire_ct"])
             except Exception:
+                continue
+            # Attachments first, like the client's send path: the
+            # envelope is attempted only once every blob is placed
+            # (or the peer provably predates blob support — its text
+            # still goes). A blob that can't be placed yet keeps the
+            # whole message queued for the next cycle.
+            try:
+                manifest = json.loads(msg.get("attachments") or "[]")
+            except Exception:
+                manifest = []
+            blobs_ok = True
+            for meta in manifest:
+                if not isinstance(meta, dict):
+                    continue
+                blob_id = meta.get("blob") or ""
+                ct_size = meta.get("ct_size")
+                if not blob_id or not isinstance(ct_size, int) \
+                        or not self.blobs.has(blob_id):
+                    continue
+                ticket = build_blob_ticket(self.identity, blob_id,
+                                           ct_size)
+                if deliver_blob(targets, ticket,
+                                self.blobs.path(blob_id),
+                                ct_size) == "retry":
+                    blobs_ok = False
+                    break
+            if not blobs_ok:
                 continue
             envelope = {
                 "v": PROTOCOL_VERSION, "type": "message",
@@ -423,7 +607,8 @@ class RelayDaemon:
             if method != "POST":
                 return 404, {"error": "not found"}
             if path == "/api/send":
-                return 200, client.send(obj["contact"], obj["message"])
+                return 200, client.send(obj["contact"], obj["message"],
+                                        attachments=obj.get("attachments"))
             if path == "/api/add":
                 target = obj.get("invite") or obj.get("relay_id") \
                     or obj.get("id") or obj.get("address") or ""
@@ -529,7 +714,33 @@ class RelayDaemon:
                 else:
                     self._send(404, {"error": "not found"})
 
+            def _drain_briefly(self):
+                """Half-close and briefly drain after answering a
+                streamed request whose body may be partly unread:
+                closing a socket with unread bytes makes the kernel
+                RST the connection, which can eat the response before
+                the sender reads it."""
+                try:
+                    self.connection.shutdown(socket.SHUT_WR)
+                    self.connection.settimeout(0.3)
+                    while self.connection.recv(65536):
+                        pass
+                except OSError:
+                    pass
+
             def do_POST(self):
+                if self.path == "/v1/blob":
+                    # Raw streamed body (§5.5) — handled before the
+                    # JSON path, which would cap it at 1 MB. The
+                    # connection closes afterwards: on a refusal the
+                    # body may be deliberately unread.
+                    status, body = daemon.handle_blob_stream(
+                        self.headers, self.rfile,
+                        self.client_address[0])
+                    self._send(status, body)
+                    self.close_connection = True
+                    self._drain_briefly()
+                    return
                 try:
                     length = int(self.headers.get("Content-Length") or 0)
                     if length <= 0 or length > 1_000_000:
@@ -544,6 +755,9 @@ class RelayDaemon:
                         obj, self.client_address[0])
                 elif self.path == "/v1/contact-accept":
                     status, body = daemon.handle_contact_accept(
+                        obj, self.client_address[0])
+                elif self.path == "/v1/blob-check":
+                    status, body = daemon.handle_blob_check(
                         obj, self.client_address[0])
                 elif self.path == "/v1/message":
                     status, body = daemon.handle_message(

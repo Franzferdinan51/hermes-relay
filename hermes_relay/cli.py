@@ -136,6 +136,16 @@ def cmd_config(args):
         from .client import parse_notify_target_spec
         fields["notify_targets"] = [
             parse_notify_target_spec(spec) for spec in args.notify_target]
+    if args.max_attachment_mb:
+        if args.max_attachment_mb < 1:
+            raise RelayError("max-attachment-mb must be at least 1")
+        fields["max_attachment_mb"] = args.max_attachment_mb
+    if args.max_message_attachments_mb:
+        if args.max_message_attachments_mb < 1:
+            raise RelayError("max-message-attachments-mb must be at "
+                             "least 1")
+        fields["max_message_attachments_mb"] = \
+            args.max_message_attachments_mb
     if changed:
         if not addrs:
             raise RelayError("invite must advertise at least one address")
@@ -156,7 +166,10 @@ def cmd_config(args):
                 "notify_chat_id": first_chat.get("chat_id", "")
                                   if first_chat else "",
                 "notify_user_id": first_chat.get("user_id", "")
-                                  if first_chat else ""},
+                                  if first_chat else "",
+                "max_attachment_mb": data.get("max_attachment_mb", 500),
+                "max_message_attachments_mb": data.get(
+                    "max_message_attachments_mb", 1024)},
                args.json)
         return 0
     update_keyfile_at(home, **fields)
@@ -519,11 +532,32 @@ def cmd_requests(args):
 # messaging
 # ---------------------------------------------------------------------------
 
+def _fmt_atts(m) -> str:
+    atts = m.get("attachments") or []
+    if not atts:
+        return ""
+    parts = []
+    for a in atts:
+        note = f"📎 {a['name']} ({a['mime']}, {a['size']} bytes)"
+        if a["state"] != "ready":
+            note += " [not downloaded]"
+        parts.append(note)
+    return "\n    " + "\n    ".join(parts)
+
+
 def cmd_send(args):
     client = _client(args)
-    result = client.send(args.contact, " ".join(args.message))
-    _print(result, args.json) if args.json else print(
-        f"[{result['status']}] → {result['to']}  (id {result['id'][:8]})")
+    result = client.send(args.contact, " ".join(args.message),
+                         attachments=args.attach)
+    if args.json:
+        _print(result, True)
+    else:
+        att_note = ""
+        if result.get("attachments"):
+            att_note = "  📎 " + ", ".join(
+                a["name"] for a in result["attachments"])
+        print(f"[{result['status']}] → {result['to']}  "
+              f"(id {result['id'][:8]}){att_note}")
     return 0
 
 
@@ -536,7 +570,8 @@ def cmd_inbox(args):
     if not messages:
         print("inbox empty")
     for m in messages:
-        print(f"[{_fmt_ts(m['ts'])}] {m['peer_name']}: {m['body']}")
+        print(f"[{_fmt_ts(m['ts'])}] {m['peer_name']}: {m['body']}"
+              f"{_fmt_atts(m)}")
     return 0
 
 
@@ -551,13 +586,15 @@ def cmd_history(args):
     for m in messages:
         who = "me" if m["direction"] == "out" else m["peer_name"]
         flag = "" if m["direction"] == "in" else f" [{m['status']}]"
-        print(f"[{_fmt_ts(m['ts'])}] {who}: {m['body']}{flag}")
+        print(f"[{_fmt_ts(m['ts'])}] {who}: {m['body']}{flag}"
+              f"{_fmt_atts(m)}")
     return 0
 
 
 def cmd_export(args):
     client = _client(args)
-    text = client.export(fmt=args.format, query=args.contact)
+    text = client.export(fmt=args.format, query=args.contact,
+                         attachments_dir=args.attachments)
     if args.out:
         Path(args.out).write_text(text, encoding="utf-8")
         print(f"exported to {args.out}")
@@ -634,6 +671,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--notify-targets-clear", action="store_true",
                    help="clear the stored notification target list "
                         "(back to the default: local session only)")
+    p.add_argument("--max-attachment-mb", type=int, metavar="MB",
+                   help="per-file attachment cap in MB (default 500); "
+                        "also the cap your daemon enforces on files "
+                        "pushed to you")
+    p.add_argument("--max-message-attachments-mb", type=int, metavar="MB",
+                   help="per-message total attachment cap in MB "
+                        "(default 1024)")
     p.set_defaults(fn=cmd_config)
 
     p = sub.add_parser("daemon", help="control the relay daemon")
@@ -663,7 +707,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("send", help="send a message to a contact")
     p.add_argument("contact")
-    p.add_argument("message", nargs="+")
+    p.add_argument("message", nargs="*",
+                   help="message text (may be empty with --attach)")
+    p.add_argument("--attach", action="append", metavar="PATH",
+                   help="attach a local file (repeatable; streamed "
+                        "and end-to-end encrypted like the text)")
     p.set_defaults(fn=cmd_send)
 
     p = sub.add_parser("inbox", help="read unread incoming messages")
@@ -679,6 +727,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--format", choices=["json", "text"], default="json")
     p.add_argument("--contact")
     p.add_argument("--out")
+    p.add_argument("--attachments", metavar="DIR",
+                   help="also write decrypted attachments under DIR "
+                        "(one folder per contact, hash-verified)")
     p.set_defaults(fn=cmd_export)
 
     p = sub.add_parser("backup", help="write a passphrase-encrypted "

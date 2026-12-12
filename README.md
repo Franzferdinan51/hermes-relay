@@ -124,6 +124,54 @@ give each its own home and port — terminal A:
 Data lives in `~/.hermes-relay` (override with `HERMES_RELAY_HOME`,
 or pass `--home DIR` before the subcommand on any call).
 
+## Attachments & rich messages
+
+Messages can carry files — photos, videos, anything:
+
+```bash
+hermes-relay send "John Doe" "watch this" --attach clip.mp4 --attach notes.pdf
+```
+
+- **How they travel:** each file is encrypted with its own random
+  data key (chunked streaming encryption, 1 MiB frames — neither
+  side ever holds a whole file in memory) and pushed to the peer's
+  daemon as a raw ciphertext stream *before* the message envelope.
+  The envelope carries only metadata (name, mime, size, the
+  plaintext SHA-256, and the data key wrapped with the same hybrid
+  PQ construction as message bodies) inside its signed, encrypted
+  payload. Nothing is base64'd into JSON. The receiver re-hashes
+  what landed and discards anything that doesn't match its signed
+  content address; after decryption the bytes must match the
+  SHA-256 or the attachment is shown as corrupt, never as the file.
+- **Caps:** **500 MB per file, 1 GB per message** by default — and
+  they're settings, not constants: `max_attachment_mb` /
+  `max_message_attachments_mb` (`hermes-relay config
+  --max-attachment-mb 50`, or the settings form). The sender refuses
+  an oversize file before sending a byte; the receiver refuses an
+  over-cap push before reading one, and aborts mid-stream if a
+  stream overruns — partial blobs are always discarded.
+- **Storage:** blobs rest as ciphertext only, in
+  `<home>/blobs/`, content-addressed by ciphertext hash. A blob no
+  delivered message ever referenced is garbage-collected after 24 h;
+  referenced blobs stay. Attachments count against *your* disk on
+  both sides — lower the caps if that's a problem.
+- **Older peers:** a peer whose client predates attachments still
+  gets the **text** — the attachment metadata is just a field it
+  ignores (PROTOCOL §5.5, §10). Attachments are invisible to it,
+  never a reason to drop the message.
+- **Surfaces:** CLI `--attach` (repeatable); MCP/plugin send tools
+  take an `attachments` list of local paths; the desktop page has an
+  attach button plus drag-and-drop and paste, renders images and
+  videos inline (served decrypted through the same
+  gateway-authenticated plugin API as message bodies), other files
+  as download chips, and renders plain links plus light markdown
+  (**bold**, *italic*, `code`, [links](…)) — escaped first, no raw
+  HTML ever. `inbox`/`history` list attachment names; `export
+  --attachments DIR` writes the decrypted files next to the chat
+  export. Arrival notifications mention attachments ("📎 2
+  attachments: clip.mp4, notes.pdf") without previews beyond the
+  message text itself.
+
 ## Run the daemon at login (macOS)
 
 `hermes-relay daemon start` runs the daemon by hand, so a reboot
@@ -431,6 +479,8 @@ backup tool: a passphrase should never travel through tool-call logs.
   IPs exchanged ciphertext, when, and roughly how much. Your contact
   graph itself is never transmitted — it exists only in your local
   store — but a peer necessarily knows your advertised addresses.
+  Attachment filenames and types are inside the encrypted payload,
+  but a blob push's size and timing are as visible as any message's.
 - **No forward secrecy in v1.** Keys are static: if your keyfile is
   stolen, recorded ciphertext to/from you can be decrypted. (BitChat's
   Noise sessions with one-time prekeys — the PQXDH pattern — are the
