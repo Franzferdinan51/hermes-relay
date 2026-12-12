@@ -33,6 +33,34 @@ first so the history is visible.
 
 ## Next — grabbable items
 
+### Add-by-ID discovery (DHT) — shipped 2026-12-12
+- [x] **What shipped:** users hand out a **Relay ID** (`hr_` + base32
+  of SHA-1(sign_pub) ‖ SHA-256 key commitment, 82 chars) instead of
+  an IP. The daemon publishes a dual-signed endpoint record to the
+  Mainline DHT (BEP 44: immutable chunks + a mutable manifest under
+  the owner's key), refreshed every 10 min, 1 h expiry. Add-by-ID in
+  CLI (`contacts add --id`), MCP (`add_contact_by_id`), plugin tool
+  (`relay_add_contact`), and both pages (paste box auto-detects ID /
+  invite / raw address); unresolved adds queue as pending lookups and
+  the daemon retries them. Verification is total: ID↔key commitment,
+  both signatures, freshness — a record for different keys can never
+  resolve. Spec: PROTOCOL.md §12. Suite covers publish→lookup→add→
+  message via ID only, forgery, tampering, PQ-strip, expiry,
+  rollback, and DHT-down fallback, all against an in-memory fake DHT.
+- **Follow-ups (separate future items, NOT built):**
+  - [ ] Optional user-chosen **rendezvous relays**: a contact agrees
+        out-of-band on a mailbox relay (any volunteer's daemon or a
+        future public good relay) for users whose DHT is blocked by
+        their ISP/network.
+  - [ ] **Onion addresses** as first-class advertised addresses
+        (`*.onion` candidates in cards/records) for users who want
+        NAT-free reachability and IP hiding from contacts.
+  - [ ] NAT hole-punching / relayed transport for daemons with no
+        reachable advertised address at all.
+  - [ ] Live-Mainline interop watch: periodic real-network publish/
+        lookup smoke (kept out of CI by design — the suite is
+        hermetic against the fake).
+
 ### Forward secrecy via one-time prekeys (PQXDH-style)
 - **What:** contacts exchange batches of signed one-time prekeys
   (X25519 + ML-KEM) via a new protocol object; each message consumes

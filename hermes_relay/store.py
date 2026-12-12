@@ -72,6 +72,14 @@ CREATE TABLE IF NOT EXISTS pending_accepts (
     address    TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS pending_lookups (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind       TEXT NOT NULL,           -- 'relay_id' | 'address'
+    target     TEXT NOT NULL,           -- the Relay ID or host:port
+    intro      TEXT,                    -- intro to send once resolved
+    created_at REAL NOT NULL,
+    UNIQUE(kind, target)
+);
 CREATE INDEX IF NOT EXISTS idx_messages_peer ON messages(peer, ts);
 """
 
@@ -338,6 +346,48 @@ class Store:
         self.conn.execute(
             "DELETE FROM pending_accepts WHERE sign_pub=?", (sign_pub,))
         self.conn.commit()
+
+    # ------------------------------------------------------------------
+    # pending lookups — add-by-ID / add-by-address intents that could not
+    # complete immediately (DHT unreachable, peer unresolved). The
+    # daemon's flush loop retries them; a row is the whole state.
+    # ------------------------------------------------------------------
+    def add_pending_lookup(self, kind: str, target: str,
+                           intro: str | None = None) -> dict:
+        self.conn.execute(
+            "INSERT INTO pending_lookups(kind, target, intro, created_at)"
+            " VALUES (?,?,?,?)"
+            " ON CONFLICT(kind, target) DO UPDATE SET intro=excluded.intro",
+            (kind, target, intro, time.time()))
+        self.conn.commit()
+        row = self.conn.execute(
+            "SELECT * FROM pending_lookups WHERE kind=? AND target=?",
+            (kind, target)).fetchone()
+        return dict(row)
+
+    def list_pending_lookups(self, kind: str | None = None):
+        if kind:
+            rows = self.conn.execute(
+                "SELECT * FROM pending_lookups WHERE kind=?"
+                " ORDER BY created_at", (kind,))
+        else:
+            rows = self.conn.execute(
+                "SELECT * FROM pending_lookups ORDER BY created_at")
+        return [dict(r) for r in rows]
+
+    def delete_pending_lookup(self, lookup_id: int) -> bool:
+        cur = self.conn.execute(
+            "DELETE FROM pending_lookups WHERE id=?", (lookup_id,))
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def delete_pending_lookup_by_target(self, kind: str,
+                                        target: str) -> bool:
+        cur = self.conn.execute(
+            "DELETE FROM pending_lookups WHERE kind=? AND target=?",
+            (kind, target))
+        self.conn.commit()
+        return cur.rowcount > 0
 
     def add_message(self, *, msg_id, peer, direction, ts, status,
                     wire_ct=None, local_ct=None, receipt_sig=None,

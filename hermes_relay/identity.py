@@ -166,7 +166,8 @@ def update_keyfile_at(home, **fields) -> dict:
     home = Path(home)
     data = load_keyfile_at(home)
     allowed = {"name", "address", "addresses", "port", "bind",
-               "flush_interval_secs"}
+               "flush_interval_secs", "discovery",
+               "discovery_interval_secs"}
     for key, value in fields.items():
         if key in allowed:
             data[key] = value

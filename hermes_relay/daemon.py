@@ -12,7 +12,11 @@ Endpoints (POST, JSON):
   GET /health          — {"ok": true, "v": 1}; reveals nothing else.
 
 A background thread flushes the local outbox (store-and-forward): queued
-messages are retried until a valid signed receipt comes back.
+messages are retried until a valid signed receipt comes back. A second
+thread publishes the daemon's dual-signed endpoint record to the
+Mainline DHT (add-by-ID discovery, PROTOCOL.md §12) and the flush loop
+retries queued add-by-ID/address lookups; both are best-effort and
+never affect the peer endpoints.
 
 Binds 127.0.0.1 by default. Binding a routable address (LAN, public, VPN)
 is an explicit opt-in at `init` time (or `config`), because the daemon is
@@ -32,11 +36,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from . import PROTOCOL_VERSION
+from .discovery import (NullDiscovery, build_endpoint_record,
+                        default_backend, resolve_card)
 from .identity import DBFILE, load_identity_at, load_keyfile_at
-from .protocol import (build_contact_accept, build_receipt, card_addresses,
-                       delivery_addresses, open_message_envelope,
-                       verify_contact_accept, verify_contact_request,
-                       verify_receipt)
+from .protocol import (build_contact_accept, build_contact_request,
+                       build_receipt, card_addresses, delivery_addresses,
+                       open_message_envelope, verify_contact_accept,
+                       verify_contact_request, verify_receipt)
 from .store import Store
 from .transport import send_first
 
@@ -52,7 +58,7 @@ FLUSH_INTERVAL = 20.0
 
 class RelayDaemon:
     def __init__(self, home, host: str | None = None, port: int | None = None,
-                 flush_interval: float | None = None):
+                 flush_interval: float | None = None, discovery=None):
         self.home = Path(home)
         keyfile = load_keyfile_at(self.home)
         self.identity = load_identity_at(self.home)
@@ -61,6 +67,20 @@ class RelayDaemon:
         self.port = port if port is not None else int(keyfile.get("port", 8799))
         self.flush_interval = flush_interval if flush_interval is not None \
             else float(keyfile.get("flush_interval_secs", FLUSH_INTERVAL))
+        # Add-by-ID discovery: publish our endpoint record to the DHT
+        # while we run, and resolve queued lookups in the flush loop.
+        # "discovery": "off" in the keyfile disables it entirely; tests
+        # inject a FakeDHT. A backend that fails is indistinguishable
+        # from "not found" — invites keep working regardless.
+        if discovery is not None:
+            self.discovery = discovery
+        elif keyfile.get("discovery", "on") == "off":
+            self.discovery = NullDiscovery()
+        else:
+            self.discovery = default_backend()
+        self.discovery_interval = max(
+            60, int(keyfile.get("discovery_interval_secs", 600)))
+        self._discovery_seq = 0
         self._rate: dict[str, deque] = defaultdict(deque)
         self._rate_lock = threading.Lock()
         self._stop = threading.Event()
@@ -148,6 +168,23 @@ class RelayDaemon:
                 mldsa_pub=card.get("mldsa_pub", ""),
                 name=card.get("name", ""),
                 addresses=card_addresses(card), status="accepted")
+        else:
+            # Add-by-address completion: we sent a request to a bare
+            # host:port without knowing any keys, so no pending_out
+            # contact could exist. A *verified* accept (dual signatures
+            # checked above) against an outstanding address lookup
+            # completes the contact with the accept's real card. The
+            # accept doesn't say which address it answers, so it
+            # satisfies the oldest outstanding lookup.
+            lookups = self.store.list_pending_lookups(kind="address")
+            if lookups:
+                self.store.upsert_contact(
+                    sign_pub=sign_pub, box_pub=card.get("box_pub", ""),
+                    mlkem_pub=card.get("mlkem_pub", ""),
+                    mldsa_pub=card.get("mldsa_pub", ""),
+                    name=card.get("name", ""),
+                    addresses=card_addresses(card), status="accepted")
+                self.store.delete_pending_lookup(lookups[0]["id"])
         return 202, GENERIC_OK
 
     def handle_message(self, obj: dict, source_ip: str = ""):
@@ -178,7 +215,74 @@ class RelayDaemon:
     # ------------------------------------------------------------------
     # outbox flush (store-and-forward)
     # ------------------------------------------------------------------
+    # ------------------------------------------------------------------
+    # discovery: publish our endpoint record; resolve queued lookups
+    # ------------------------------------------------------------------
+    def publish_discovery(self) -> bool:
+        """Publish (or refresh) our dual-signed endpoint record under
+        our Relay ID. Best effort: failure just means add-by-ID finds
+        nothing until the next refresh — invites are unaffected."""
+        if isinstance(self.discovery, NullDiscovery):
+            return False
+        try:
+            seq = max(int(time.time()), self._discovery_seq + 1)
+            record = build_endpoint_record(
+                self.identity, self.my_addresses(), seq=seq)
+            if self.discovery.publish(self.identity, record):
+                self._discovery_seq = seq
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _discovery_loop(self):
+        while not self._stop.is_set():
+            self.publish_discovery()
+            if self._stop.wait(self.discovery_interval):
+                break
+
+    def _flush_pending_lookups(self):
+        """Retry queued add-by-ID / add-by-address intents.
+
+        Relay-ID rows resolve through discovery; on success the contact
+        request goes out exactly as in the direct flow and the row is
+        consumed (the resulting pending_out contact is then ordinary —
+        resend is a user action, as in v1). Address rows simply re-send
+        the request; the peer's accept completes them (see
+        handle_contact_accept). Address intents older than 7 days are
+        dropped as stale."""
+        for row in self.store.list_pending_lookups():
+            try:
+                if row["kind"] == "relay_id":
+                    card = resolve_card(self.discovery, row["target"])
+                    if card is None:
+                        continue
+                    self.store.upsert_contact(
+                        sign_pub=card["sign_pub"], box_pub=card["box_pub"],
+                        mlkem_pub=card.get("mlkem_pub", ""),
+                        mldsa_pub=card.get("mldsa_pub", ""),
+                        name=card.get("name", ""),
+                        addresses=card_addresses(card),
+                        status="pending_out")
+                    request = build_contact_request(
+                        self.identity, self.my_addresses(), card,
+                        row.get("intro"))
+                    send_first(card_addresses(card),
+                               "/v1/contact-request", request)
+                    self.store.delete_pending_lookup(row["id"])
+                elif row["kind"] == "address":
+                    if time.time() - row["created_at"] > 7 * 86400:
+                        self.store.delete_pending_lookup(row["id"])
+                        continue
+                    request = build_contact_request(
+                        self.identity, self.my_addresses(), {}, None)
+                    send_first([row["target"]], "/v1/contact-request",
+                               request)
+            except Exception:
+                continue  # one bad lookup must not stall the flush loop
+
     def flush_outbox_once(self) -> int:
+        self._flush_pending_lookups()
         # Pending contact-accept notifications first (fire-and-forget: the
         # accept endpoint always answers 202, so any response = delivered).
         for pending in self.store.list_pending_accepts():
@@ -235,7 +339,7 @@ class RelayDaemon:
     def _ui_client(self):
         if self._client is None:
             from .client import RelayClient
-            self._client = RelayClient(self.home)
+            self._client = RelayClient(self.home, discovery=self.discovery)
         return self._client
 
     def handle_api(self, method: str, path: str, query: dict, obj: dict):
@@ -250,6 +354,7 @@ class RelayDaemon:
                     "contacts": client.list_contacts(),
                     "blocked": client.list_blocked(),
                     "requests": client.list_requests(),
+                    "pending_lookups": client.pending_lookups(),
                     "inbox": client.inbox(limit=50, mark_read=False),
                 }
             if method == "GET" and path == "/api/export":
@@ -261,8 +366,10 @@ class RelayDaemon:
             if path == "/api/send":
                 return 200, client.send(obj["contact"], obj["message"])
             if path == "/api/add":
-                return 200, client.add_contact(obj["invite"],
-                                               intro=obj.get("intro"))
+                target = obj.get("invite") or obj.get("relay_id") \
+                    or obj.get("id") or obj.get("address") or ""
+                return 200, client.add_contact_any(
+                    target, intro=obj.get("intro"))
             if path == "/api/accept":
                 return 200, client.accept_request(obj["id"])
             if path == "/api/decline":
@@ -396,6 +503,9 @@ class RelayDaemon:
         self.port = self._server.server_address[1]  # resolves port 0
         thread = threading.Thread(target=self._flush_loop, daemon=True)
         thread.start()
+        if not isinstance(self.discovery, NullDiscovery):
+            threading.Thread(target=self._discovery_loop,
+                             daemon=True).start()
         return self._server
 
     def serve_forever(self):

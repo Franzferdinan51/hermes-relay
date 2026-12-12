@@ -59,9 +59,12 @@ def cmd_init(args):
     print(f"home:        {info['home']}")
     print(f"advertising: {', '.join(info['addresses'])}  "
           f"(daemon binds {info['bind']}:{info['port']})")
+    print(f"your Relay ID: {info['relay_id']}")
     print(f"your invite: {client.invite_token()}")
-    print("\nshare the invite with people you want to message with; "
-          "start the daemon with: hermes-relay daemon start")
+    print("\nshare your Relay ID with people you want to message with "
+          "(they add you by ID — no IP changes hands), or share the "
+          "invite as a fallback; start the daemon with: "
+          "hermes-relay daemon start")
     return 0
 
 
@@ -70,6 +73,7 @@ def cmd_invite(args):
     if args.json:
         info = client.account_info()
         _print({"invite": client.invite_token(),
+                "relay_id": info["relay_id"],
                 "fingerprint": info["fingerprint"],
                 "address": info["address"]}, True)
     else:
@@ -232,11 +236,15 @@ def cmd_contacts(args):
                                         search=args.search)
         blocked = client.list_blocked()
         if args.json:
-            _print({"contacts": contacts, "blocked": blocked}, True)
+            _print({"contacts": contacts, "blocked": blocked,
+                    "pending_lookups": client.pending_lookups()}, True)
             return 0
         if not contacts and not blocked:
             print("no contacts yet — add one with: "
-                  "hermes-relay contacts add <invite>")
+                  "hermes-relay contacts add --id <their Relay ID>")
+        for lk in client.pending_lookups():
+            print(f"{lk['target']:<24} {'resolving…':<12} "
+                  f"(queued {lk['kind']} lookup — daemon retries)")
         for c in contacts:
             print(f"{c['display']:<24} {c['status']:<12} "
                   f"{c['fingerprint']}  {c['address']}")
@@ -244,11 +252,21 @@ def cmd_contacts(args):
             print(f"{b['display']:<24} {'blocked':<12} {b['sign_pub'][:20]}…")
         return 0
     if args.action == "add":
-        result = client.add_contact(args.invite, intro=args.intro)
+        if getattr(args, "relay_id", None):
+            result = client.add_contact_by_id(args.relay_id,
+                                              intro=args.intro)
+        else:
+            result = client.add_contact_any(args.invite, intro=args.intro)
+        if args.json:
+            _print(result, True)
+            return 0
+        if result.get("queued"):
+            print(f"queued: {result.get('note') or 'will retry'}")
+            return 0
         state = "request sent" if result["request_sent"] else \
             "request recorded (peer offline — resend later)"
         print(f"{result.get('note') or state}: "
-              f"{result['name'] or result['fingerprint']} "
+              f"{result.get('name') or result.get('fingerprint') or result.get('relay_id')} "
               f"[{result['status']}]")
         return 0
     if args.action == "rename":
@@ -445,6 +463,9 @@ def build_parser() -> argparse.ArgumentParser:
                                       "addresses", "prefer"])
     p.add_argument("invite", nargs="?")
     p.add_argument("label", nargs="?")
+    p.add_argument("--id", dest="relay_id", metavar="RELAY_ID",
+                   help="with 'add': add by Relay ID (hr_...) — resolved "
+                        "via DHT discovery; no IP changes hands")
     p.add_argument("--intro", help="intro message sent with a contact request")
     p.add_argument("--status", help="filter list by status")
     p.add_argument("--search", help="search list by name/label/fingerprint")
@@ -505,8 +526,10 @@ def main(argv=None) -> int:
             args.target = args.invite
             if not args.target:
                 parser.error(f"contacts {args.action} needs <target>")
-        elif args.action == "add" and not args.invite:
-            parser.error("contacts add needs <invite>")
+        elif args.action == "add" and not args.invite \
+                and not getattr(args, "relay_id", None):
+            parser.error("contacts add needs <invite>, a Relay ID, "
+                         "an address, or --id <relay-id>")
     if args.command == "requests" and args.action != "list" and not args.id:
         parser.error(f"requests {args.action} needs <id>")
     try:

@@ -27,6 +27,14 @@ anywhere:
 mlkem_pub ‖ mldsa_pub)`, base32, first 20 chars grouped `XXXX-XXXX-
 XXXX-XXXX-XXXX`.
 
+**Relay ID** (shareable address-free identifier, §12): `hr_` + base32
+of `SHA-1(sign_pub) ‖ SHA-256(sign_pub ‖ box_pub ‖ mlkem_pub ‖
+mldsa_pub)[0:20]`, chunked in groups of 4. The first half is the DHT
+lookup key (BEP 44 mutable items are addressed by SHA-1 of the
+publisher's Ed25519 key, so the ID must carry it); the second half
+commits to the full four-key set. The display name remains non-unique
+decoration — the Relay ID is the identity.
+
 **Public card** — the only identity material that ever travels:
 
 ```json
@@ -255,6 +263,85 @@ negotiation and no downgrade path.
 | object | typical size |
 |---|---|
 | invite token | ~4.5 KB |
+| Relay ID | 82 chars (`hr_` + 64 base32 chars in 16 chunked groups) |
 | contact-request (no intro) | ~5 KB (card + ML-DSA sig) |
 | message envelope | body + ~6 KB overhead (KEM ct + ML-DSA sig inside) |
 | receipt | ~4.6 KB |
+| endpoint record (§12) | ~9 KB canonical JSON (chunked on the DHT) |
+
+## 12. Discovery — add-by-ID (Mainline DHT, BEP 44)
+
+Invites (§4) require handing out a token that contains your
+addresses. Discovery removes that: a user hands out only their
+**Relay ID** (§1), and the *addresses are resolved automatically*
+from a signed record the daemon publishes to the public Mainline DHT
+(BitTorrent Kademlia) — public decentralized infrastructure, no
+server of ours, no registry, no accounts.
+
+### 12.1 Endpoint record
+
+```json
+{ "v": 1, "type": "endpoint_record",
+  "relay_id": "hr_...", "name": "Alice",
+  "sign_pub": "...", "box_pub": "...",
+  "mlkem_pub": "...", "mldsa_pub": "...",
+  "addresses": ["192.0.2.10:8799", "198.51.100.3:8799"],
+  "ts": 1734044400.0, "exp": 1734048000.0, "seq": 1734044400,
+  "sig": "...", "pq_sig": "..." }
+```
+
+Dual-signed over the canonical form (§2), exactly like every other
+protocol object. Records are published while the daemon runs and
+refreshed every 600 s; `exp` is `ts + 3600` — a record an hour old is
+dead whether or not anyone republishes.
+
+### 12.2 DHT storage layout
+
+A record is ~9 KB; a BEP 44 value is at most 1000 bytes. Storage is
+therefore two-tier:
+
+- the record's canonical bytes are split into ≤900-byte chunks, each
+  stored as a BEP 44 **immutable** item (target = SHA-1 of the chunk);
+- one BEP 44 **mutable** item under the owner's signing key (target =
+  SHA-1(sign_pub) — the Relay ID's lookup half) holds a manifest:
+  `{seq, n, len, exp, h}` where `h` is the concatenation of the
+  chunks' SHA-1 digests. The manifest's BEP 44 signature and `seq`
+  are BEP 44's own; `seq` is seconds-since-epoch and strictly
+  increases per publication, so DHT nodes reject pointer rollbacks.
+
+### 12.3 Lookup and verification
+
+Given a Relay ID, a resolver MUST:
+
+1. parse the ID into (target, commitment);
+2. fetch the mutable item at `target`; require SHA-1(`k`) = target
+   and a valid BEP 44 signature; take the highest `seq`;
+3. fetch each immutable chunk by its digest from the manifest
+   (verifying SHA-1 per chunk) and reassemble the record;
+4. verify the record itself, ALL of: its `relay_id` equals the
+   queried ID; SHA-1(`sign_pub`) = target; the §1 commitment over its
+   four public keys equals the ID's commitment; **both** signatures
+   verify against those keys (§2 — no classical-only fallback);
+   `exp` is in the future and `ts` is not more than 600 s ahead of
+   the local clock.
+
+Any failure at any step = "not found". Resolvers MUST NOT distinguish
+failure causes to the user beyond that, and MUST NOT use addresses
+from an unverified record. A verified record yields the peer's public
+card; the contact request then proceeds exactly as in §5.1, with §7
+address-selection semantics. If resolution fails (DHT unreachable,
+record absent or invalid), the add MAY be queued locally and retried
+(store-and-forward discipline), and the invite flow (§4) remains the
+always-available fallback. Discovery failure MUST NOT affect any
+other protocol behavior.
+
+### 12.4 What discovery does and does not do
+
+Discovery removes *handing out* IP addresses. It does **not** hide
+your IP from the DHT or from contacts (the record is public signed
+data containing your advertised addresses; direct connections reveal
+IPs as always), and it does **not** traverse NAT — a daemon still
+needs at least one reachable advertised address. The DHT is
+unauthenticated infrastructure: its only role is storage/retrieval,
+and all trust comes from the record's dual signatures and the ID's
+key commitment.

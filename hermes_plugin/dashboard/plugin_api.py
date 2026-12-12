@@ -108,6 +108,8 @@ def state() -> dict:
         "account": c.account_info(),
         "settings": c.get_settings(),
         "invite": c.invite_token(),
+        "relay_id": c.relay_id,
+        "pending_lookups": c.pending_lookups(),
         "contacts": c.list_contacts(),
         "blocked": c.list_blocked(),
         "requests": c.list_requests(),
@@ -122,7 +124,9 @@ def send(body: SendBody) -> dict:
 
 @router.post("/add")
 def add(body: AddBody) -> dict:
-    return _call(_client().add_contact, body.invite, intro=body.intro)
+    # The paste box auto-detects: invite token (hr1_...), Relay ID
+    # (hr_...), or a raw host:port address.
+    return _call(_client().add_contact_any, body.invite, intro=body.intro)
 
 
 @router.post("/accept")

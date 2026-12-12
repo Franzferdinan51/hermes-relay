@@ -236,10 +236,10 @@ function RelayPage() {
                     ]
                   }, c.sign_pub)
                 )
-              : jsx('div', { className: 'text-(--ui-text-tertiary)', children: 'No contacts yet. Paste someone’s invite below.' }),
+              : jsx('div', { className: 'text-(--ui-text-tertiary)', children: 'No contacts yet. Paste someone’s Relay ID below.' }),
             jsx('div', { className: sectionTitleCls, children: 'Add a contact' }),
             jsx('textarea', {
-              className: inputCls, rows: 3, placeholder: 'their invite token (hr1_…)',
+              className: inputCls, rows: 3, placeholder: 'their Relay ID (hr_…), invite token (hr1_…), or host:port',
               value: inviteText, onChange: e => setInviteText(e.target.value)
             }),
             jsx('input', {
@@ -314,7 +314,7 @@ function RelayPage() {
                   ]
                 }, r.id)
               )
-            : [jsx('div', { className: 'text-(--ui-text-tertiary)', children: 'No pending requests. Share your invite (Settings tab) so people can request you.' }, 'empty')]
+            : [jsx('div', { className: 'text-(--ui-text-tertiary)', children: 'No pending requests. Share your Relay ID (Settings tab) so people can request you.' }, 'empty')]
         }),
 
       tab === 'settings' &&
@@ -349,7 +349,13 @@ function RelayPage() {
               children: 'Save settings'
             }),
             jsx('div', { className: 'text-(--ui-text-tertiary)', children: 'Bind/port changes need a daemon restart (hermes-relay daemon stop && hermes-relay daemon start).' }),
-            jsx('div', { className: sectionTitleCls, children: 'My invite' }),
+            jsx('div', { className: sectionTitleCls, children: 'My Relay ID — share this to be added' }),
+            jsx('pre', {
+              className: 'whitespace-pre-wrap break-all text-(--ui-text-secondary)',
+              children: state.relay_id || (state.account && state.account.relay_id) || ''
+            }),
+            jsx('div', { className: 'text-(--ui-text-tertiary)', children: 'People add you by this ID — no IP address changes hands. Your daemon publishes its signed endpoint record to the DHT while it runs.' }),
+            jsx('div', { className: sectionTitleCls, children: 'My invite (fallback)' }),
             jsx('pre', {
               className: 'whitespace-pre-wrap break-all text-(--ui-text-secondary)',
               children: state.invite

@@ -48,7 +48,7 @@ PAGE_HTML = r"""<!DOCTYPE html>
   <h2>Contacts</h2>
   <div id="contact-list"></div>
   <h2>Add a contact</h2>
-  <textarea id="add-invite" rows="3" placeholder="paste their invite token (hr1_...)"></textarea>
+  <textarea id="add-invite" rows="3" placeholder="paste their Relay ID (hr_...), invite token (hr1_...), or a host:port address"></textarea>
   <input id="add-intro" placeholder="intro message (optional)">
   <button id="add-btn">Send contact request</button>
   <h2>Blocked</h2>
@@ -72,7 +72,11 @@ PAGE_HTML = r"""<!DOCTYPE html>
   </div>
   <button id="set-save">Save settings</button>
   <span class="muted">bind/port changes need a daemon restart</span>
-  <h2>My invite</h2>
+  <h2>My Relay ID — share this to be added</h2>
+  <pre id="relay-id"></pre>
+  <p class="muted">People add you by this ID; no IP address changes hands.
+  Your daemon publishes its signed endpoint record to the DHT while it runs.</p>
+  <h2>My invite (fallback)</h2>
   <pre id="invite"></pre>
   <h2>Export</h2>
   <button id="export-btn">Download export (JSON)</button>
@@ -119,6 +123,7 @@ async function refresh() {
     const s = state.settings;
     $('set-name').value = s.name; $('set-addresses').value = s.addresses.join('\n');
     $('set-bind').value = s.bind; $('set-port').value = s.port; $('set-flush').value = s.flush_interval_secs;
+    $('relay-id').textContent = state.account.relay_id || '';
     $('invite').textContent = state.invite;
   } catch (e) { err(e); }
 }

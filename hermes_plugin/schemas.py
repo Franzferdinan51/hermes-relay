@@ -28,9 +28,21 @@ ACCOUNT_INFO = _schema(
 
 MY_INVITE = _schema(
     "relay_my_invite",
-    "Get the user's hermes-relay invite token. The user shares it outside "
-    "the relay (any channel) with people who may contact-request them.",
+    "Get the user's hermes-relay Relay ID and invite token. The Relay ID "
+    "is the forward-facing way to be added — the user shares it outside "
+    "the relay (any channel) and people add them by ID, with no IP "
+    "address changing hands. The invite token is the fallback.",
     {})
+
+ADD_CONTACT = _schema(
+    "relay_add_contact",
+    "Add a hermes-relay contact from a Relay ID (hr_...), an invite "
+    "token (hr1_...), or a raw host:port address — auto-detected. A "
+    "Relay ID is resolved via decentralized DHT discovery and verified "
+    "before any request is sent; if it can't be resolved yet the add "
+    "is queued and the daemon retries. Messaging unlocks when they "
+    "accept the request.",
+    {"relay_id": _STR, "invite": _STR, "intro": _STR}, [])
 
 LIST_CONTACTS = _schema(
     "relay_list_contacts",
@@ -145,7 +157,7 @@ UPDATE_SETTINGS = _schema(
      "flush_interval_secs": {"type": "integer"}})
 
 ALL = [
-    ACCOUNT_INFO, MY_INVITE, LIST_CONTACTS, CONTACT_INFO,
+    ACCOUNT_INFO, MY_INVITE, ADD_CONTACT, LIST_CONTACTS, CONTACT_INFO,
     SET_PREFERRED_ADDRESS, SET_INVITE_ADDRESSES, RENAME_CONTACT,
     REMOVE_CONTACT, BLOCK_CONTACT, UNBLOCK_CONTACT, CONTACT_REQUESTS,
     ACCEPT_REQUEST, DECLINE_REQUEST, SEND_MESSAGE, INBOX, HISTORY,

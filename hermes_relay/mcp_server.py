@@ -8,9 +8,10 @@ can spawn this and message with it.
 Tools mirror the CLI: account_info, my_invite, list_contacts,
 search_contacts, contact_info, set_preferred_address,
 set_invite_addresses, rename_contact, remove_contact, block_contact,
-unblock_contact, list_blocked, add_contact, contact_requests,
-accept_request, decline_request, send_message, inbox, history,
-export_chat, delete_account.
+unblock_contact, list_blocked, add_contact, add_contact_by_id,
+contact_requests, accept_request, decline_request, send_message,
+inbox, history, export_chat, get_settings, update_settings,
+delete_account.
 """
 
 from __future__ import annotations
@@ -44,8 +45,10 @@ TOOLS = [
           "advertised address, contact/request/unread counts.",
           {}),
     _tool("my_invite",
-          "Return this user's invite token. Share it (outside hermes-relay) "
-          "with people who should be able to contact-request this user.",
+          "Return this user's invite token AND Relay ID. The Relay ID is "
+          "the forward-facing way to be added: share it (outside "
+          "hermes-relay) and people can add this user by ID, without any "
+          "IP address changing hands. The invite remains the fallback.",
           {}),
     _tool("list_contacts",
           "List contacts with their status (accepted / pending_out). "
@@ -93,10 +96,22 @@ TOOLS = [
           {"target": {"type": "string"}}, ["target"]),
     _tool("list_blocked", "List blocked keys.", {}),
     _tool("add_contact",
-          "Send a contact request to an invite token's owner. Creates a "
-          "pending_out contact; messaging unlocks when they accept.",
+          "Add a contact from a pasted value: an invite token (hr1_...), "
+          "a Relay ID (hr_...), or a raw host:port address — auto-detected. "
+          "Creates a pending_out contact; messaging unlocks when they "
+          "accept. If a Relay ID can't be resolved yet, the add is queued "
+          "and retried by the daemon.",
           {"invite": {"type": "string"},
            "intro": {"type": "string"}}, ["invite"]),
+    _tool("add_contact_by_id",
+          "Add a contact by Relay ID only (hr_...) — no IP address is "
+          "needed or exchanged. The ID is resolved through decentralized "
+          "DHT discovery to a dual-signed endpoint record, which is "
+          "verified against the ID before any request is sent. If it "
+          "can't be resolved yet, the add is queued (pending_resolution) "
+          "and the daemon retries.",
+          {"relay_id": {"type": "string"},
+           "intro": {"type": "string"}}, ["relay_id"]),
     _tool("contact_requests",
           "List pending incoming contact requests (with decrypted intros).",
           {}),
@@ -139,7 +154,9 @@ TOOLS = [
            "addresses": {"type": "array", "items": {"type": "string"}},
            "bind": {"type": "string"},
            "port": {"type": "integer"},
-           "flush_interval_secs": {"type": "integer"}}),
+           "flush_interval_secs": {"type": "integer"},
+           "discovery": {"type": "string", "enum": ["on", "off"]},
+           "discovery_interval_secs": {"type": "integer"}}),
     _tool("delete_account",
           "Permanently delete the hermes-relay account: keys, contacts "
           "and all messages are wiped. Requires confirm=true.",
@@ -148,13 +165,15 @@ TOOLS = [
 
 
 class RelayMCPServer:
-    def __init__(self, home=None):
+    def __init__(self, home=None, discovery=None):
         self.home = home or os.environ.get("HERMES_RELAY_HOME")
+        self._discovery = discovery
         self._client: RelayClient | None = None
 
     def client(self) -> RelayClient:
         if self._client is None:
-            self._client = RelayClient(self.home)
+            self._client = RelayClient(self.home,
+                                       discovery=self._discovery)
         return self._client
 
     # -- tool dispatch ----------------------------------------------------
@@ -164,6 +183,7 @@ class RelayMCPServer:
             return c.account_info()
         if name == "my_invite":
             return {"invite": c.invite_token(),
+                    "relay_id": c.relay_id,
                     "fingerprint": c.identity.fingerprint}
         if name == "list_contacts":
             return {"contacts": c.list_contacts(status=args.get("status"),
@@ -189,7 +209,11 @@ class RelayMCPServer:
         if name == "list_blocked":
             return {"blocked": c.list_blocked()}
         if name == "add_contact":
-            return c.add_contact(args["invite"], intro=args.get("intro"))
+            return c.add_contact_any(args["invite"],
+                                     intro=args.get("intro"))
+        if name == "add_contact_by_id":
+            return c.add_contact_by_id(args["relay_id"],
+                                       intro=args.get("intro"))
         if name == "contact_requests":
             return {"requests": c.list_requests()}
         if name == "accept_request":
@@ -212,7 +236,10 @@ class RelayMCPServer:
             return c.update_settings(
                 name=args.get("name"), addresses=args.get("addresses"),
                 bind=args.get("bind"), port=args.get("port"),
-                flush_interval_secs=args.get("flush_interval_secs"))
+                flush_interval_secs=args.get("flush_interval_secs"),
+                discovery=args.get("discovery"),
+                discovery_interval_secs=args.get(
+                    "discovery_interval_secs"))
         if name == "delete_account":
             if args.get("confirm") is not True:
                 raise RelayError("delete_account requires confirm=true")

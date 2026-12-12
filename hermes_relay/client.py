@@ -16,6 +16,8 @@ import nacl.secret
 import nacl.utils
 
 from .crypto import b64d, b64e, fingerprint_of, new_identity
+from .discovery import (card_relay_id, default_backend, identity_relay_id,
+                        is_relay_id, normalize_relay_id, resolve_card)
 from .identity import (DBFILE, KEYFILE, addresses_of, data_home,
                        load_identity_at, load_keyfile_at, save_identity_at,
                        update_keyfile_at)
@@ -31,13 +33,33 @@ class RelayError(Exception):
     pass
 
 
+def _looks_like_address(text: str) -> bool:
+    """Loose host:port shape check for the paste-box add (the transport
+    stays the judge of reachability; this only routes the input)."""
+    if not text or len(text) > 255 or any(c.isspace() for c in text):
+        return False
+    host, sep, port = text.rpartition(":")
+    return bool(sep and host and port.isdigit()
+                and 0 < int(port) < 65536)
+
+
 class RelayClient:
-    def __init__(self, home=None):
+    def __init__(self, home=None, discovery=None):
         self.home = Path(home) if home else data_home()
         self.keyfile = load_keyfile_at(self.home)
         self.identity = load_identity_at(self.home)
         self.store = Store(self.home / DBFILE)
         self._local_box = nacl.secret.SecretBox(b64d(self.keyfile["local_key"]))
+        # Discovery backend for add-by-ID. Constructing the default
+        # (Mainline DHT) does no I/O; tests inject FakeDHT/NullDiscovery.
+        self.discovery = discovery if discovery is not None \
+            else default_backend()
+
+    @property
+    def relay_id(self) -> str:
+        """Our shareable Relay ID — the forward-facing way to be added.
+        IPs stay under the hood; this is what you hand out."""
+        return identity_relay_id(self.identity)
 
     @property
     def my_addresses(self) -> list:
@@ -66,6 +88,7 @@ class RelayClient:
         from . import pq
         return {
             "name": self.identity.name,
+            "relay_id": self.relay_id,
             "fingerprint": self.identity.fingerprint,
             "sign_pub": self.identity.sign_pub_b64,
             "box_pub": self.identity.box_pub_b64,
@@ -93,15 +116,20 @@ class RelayClient:
     def get_settings(self) -> dict:
         return {
             "name": self.identity.name,
+            "relay_id": self.relay_id,
             "addresses": self.my_addresses,
             "bind": self.keyfile.get("bind", "127.0.0.1"),
             "port": self.keyfile.get("port", 8799),
             "flush_interval_secs": self.keyfile.get("flush_interval_secs", 20),
+            "discovery": self.keyfile.get("discovery", "on"),
+            "discovery_interval_secs": self.keyfile.get(
+                "discovery_interval_secs", 600),
             "home": str(self.home),
         }
 
     def update_settings(self, *, name=None, addresses=None, bind=None,
-                        port=None, flush_interval_secs=None) -> dict:
+                        port=None, flush_interval_secs=None, discovery=None,
+                        discovery_interval_secs=None) -> dict:
         fields = {}
         if name is not None:
             fields["name"] = name
@@ -116,6 +144,13 @@ class RelayClient:
             fields["port"] = int(port)
         if flush_interval_secs is not None:
             fields["flush_interval_secs"] = max(5, int(flush_interval_secs))
+        if discovery is not None:
+            if discovery not in ("on", "off"):
+                raise RelayError("discovery must be 'on' or 'off'")
+            fields["discovery"] = discovery
+        if discovery_interval_secs is not None:
+            fields["discovery_interval_secs"] = max(
+                60, int(discovery_interval_secs))
         if fields:
             self.keyfile = update_keyfile_at(self.home, **fields)
             if name is not None:
@@ -154,7 +189,98 @@ class RelayClient:
 
     def add_contact(self, invite_token: str, intro: str | None = None) -> dict:
         """Send a contact request to an invite holder (creates pending_out)."""
-        card = parse_invite(invite_token)
+        return self._add_from_card(parse_invite(invite_token), intro,
+                                   via="invite")
+
+    def add_contact_by_id(self, relay_id: str,
+                          intro: str | None = None) -> dict:
+        """Add someone by Relay ID only — no IP changes hands.
+
+        Resolves the ID through DHT discovery to a dual-signed endpoint
+        record, verifies it against the ID, and then runs the ordinary
+        §5.1 contact-request flow to the record's addresses. If
+        discovery can't resolve right now (DHT unreachable, record not
+        yet published), the intent is queued as a pending lookup and the
+        daemon retries it like store-and-forward — the invite flow
+        remains the fallback that always works."""
+        try:
+            relay_id = normalize_relay_id(relay_id)
+        except ValueError as exc:
+            raise RelayError(f"invalid relay id: {exc}") from exc
+        if relay_id == self.relay_id:
+            raise RelayError("that's your own relay id")
+        card = resolve_card(self.discovery, relay_id)
+        if card is None:
+            self.store.add_pending_lookup("relay_id", relay_id, intro)
+            return {"relay_id": relay_id, "status": "pending_resolution",
+                    "request_sent": False, "queued": True,
+                    "note": "could not resolve this relay id yet — "
+                            "queued; your daemon will retry. The invite "
+                            "flow still works in the meantime."}
+        result = self._add_from_card(card, intro, via="dht")
+        result["relay_id"] = relay_id
+        return result
+
+    def add_by_address(self, address: str,
+                       intro: str | None = None) -> dict:
+        """Add by a bare host:port. We know no keys yet, so the request
+        goes out unsigned-recipient (no intro — it can't be encrypted
+        without their card) and the intent is recorded as a pending
+        lookup; when their signed accept comes back, the daemon matches
+        it to this lookup and completes the contact with their real
+        card. Prefer Relay IDs or invites when you have them."""
+        address = (address or "").strip()
+        if not _looks_like_address(address):
+            raise RelayError(f"not a valid address: {address!r}")
+        self.store.add_pending_lookup("address", address, None)
+        request = build_contact_request(
+            self.identity, self.my_addresses, {}, None)
+        status, _ = send_first([address], "/v1/contact-request", request)
+        return {"address": address, "status": "pending_resolution",
+                "request_sent": status is not None, "queued": True,
+                "via": "address",
+                "note": "request sent to the address; the contact "
+                        "completes when they accept (their accept "
+                        "carries their keys)"}
+
+    def add_contact_any(self, text: str, intro: str | None = None) -> dict:
+        """The paste-box add: auto-detect invite token vs Relay ID vs
+        raw host:port and route accordingly."""
+        token = (text or "").strip()
+        if token.startswith("hr1_"):
+            return self.add_contact(token, intro=intro)
+        if is_relay_id(token):
+            return self.add_contact_by_id(token, intro=intro)
+        if _looks_like_address(token):
+            return self.add_by_address(token, intro=intro)
+        raise RelayError(
+            "unrecognized — paste an invite token (hr1_…), a Relay ID "
+            "(hr_…), or a host:port address")
+
+    def pending_lookups(self):
+        return self.store.list_pending_lookups()
+
+    def cancel_lookup(self, target: str) -> bool:
+        """Cancel a queued add-by-ID / add-by-address intent."""
+        removed = False
+        for row in self.store.list_pending_lookups():
+            candidate = row["target"]
+            if row["kind"] == "relay_id":
+                try:
+                    candidate = normalize_relay_id(candidate)
+                    wanted = normalize_relay_id(target)
+                except ValueError:
+                    continue
+                if candidate == wanted:
+                    removed |= self.store.delete_pending_lookup(row["id"])
+            elif candidate == target:
+                removed |= self.store.delete_pending_lookup(row["id"])
+        return removed
+
+    def _add_from_card(self, card: dict, intro: str | None,
+                       via: str = "invite") -> dict:
+        """The shared add flow once a verified peer card is in hand
+        (from an invite, or from a verified DHT endpoint record)."""
         sign_pub = card["sign_pub"]
         if sign_pub == self.identity.sign_pub_b64:
             raise RelayError("that's your own invite")
@@ -179,7 +305,12 @@ class RelayClient:
             status, _ = send_first(targets, "/v1/contact-request", request)
             sent = status is not None
         contact = self.store.get_contact(sign_pub)
-        return {**contact, "request_sent": sent,
+        try:
+            peer_relay_id = card_relay_id(card)
+        except Exception:
+            peer_relay_id = None
+        return {**contact, "request_sent": sent, "via": via,
+                "relay_id": peer_relay_id,
                 "fingerprint": fingerprint_of(
                     sign_pub, card["box_pub"], card.get("mlkem_pub", ""),
                     card.get("mldsa_pub", ""))}
@@ -300,6 +431,10 @@ class RelayClient:
             req = self.store.get_request(target)
             if req:
                 sign_pub, name = req["sign_pub"], req["name"]
+        if sign_pub is None and is_relay_id(target.strip()):
+            card = resolve_card(self.discovery, target.strip())
+            if card:
+                sign_pub, name = card["sign_pub"], card.get("name", "")
         if sign_pub is None:
             contact = self.store.resolve_contact(target)
             if contact:

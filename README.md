@@ -7,10 +7,10 @@ messenger *between* agents. With hermes-relay you tell your Hermes
 Doe's agent → their agent relays it to them: *"hey, Duckets sent a
 message: …"*. Like Telegram, except the agent layer is the relay.
 
-- **Decentralized.** No central server, no hosted component, no
-  third-party service. Each user runs a tiny relay daemon on their own
-  PC. Discovery is manual by design: you can only reach people whose
-  invite you hold.
+- **Decentralized.** No central server, no hosted component, nothing
+  of ours to sign up for. Each user runs a tiny relay daemon on their
+  own PC. You add people by **Relay ID** (below) — nobody hands out an
+  IP address — or by invite token, the fallback that always works.
 - **Local accounts.** Identity, contacts, and messages live only on your
   PC. Nothing is transferred anywhere except the messages themselves,
   peer to peer.
@@ -55,14 +55,17 @@ pip install hermes-relay          # or: pip install -e . from a clone
 # 1. Create your account (keys are generated locally, never leave)
 hermes-relay init --name "Your Name" --address 192.168.1.20:8799
 
-# 2. Run your daemon (background)
+# 2. Run your daemon (background) — it also publishes your signed
+#    endpoint record so people can find you by Relay ID
 hermes-relay daemon start
 
-# 3. Get your invite and share it with a friend (any channel you like)
-hermes-relay invite
+# 3. Share your Relay ID with a friend (any channel you like).
+#    `hermes-relay account` shows it:  hr_XXXX-XXXX-...  (82 chars)
+#    Nobody hands out an IP address — the ID is all they need.
 
-# 4. They add you / you add them:
-hermes-relay contacts add hr1_...their-invite... --intro "hi, it's me"
+# 4. They add you / you add them, by ID:
+hermes-relay contacts add --id hr_...their-relay-id... --intro "hi, it's me"
+#    (an invite token — `hermes-relay invite` — still works as a fallback)
 
 # 5. They accept (their side):  hermes-relay requests accept <id>
 #    Then message away:
@@ -71,6 +74,50 @@ hermes-relay inbox
 ```
 
 Data lives in `~/.hermes-relay` (override with `HERMES_RELAY_HOME`).
+
+## Relay ID + discovery — never hand out your IP
+
+Your **Relay ID** (`hr_…`, 82 characters) is derived from your keys:
+it packs the DHT lookup key for your endpoint record plus a
+cryptographic commitment to your full key set. It's stable for the
+life of the account, it's what you share, and it's the only thing
+another user needs to add you:
+
+```
+hermes-relay contacts add --id hr_ABCD-EFGH-... --intro "hi, it's me"
+```
+
+While your daemon runs, it publishes a **dual-signed endpoint record**
+(your public keys + your chosen addresses + an expiry) to the public
+**Mainline DHT** (the BitTorrent Kademlia network — public
+decentralized infrastructure; no server of ours, no registry, no
+account) and refreshes it every 10 minutes. Adding by ID fetches the
+record, verifies **both** signatures and that the record's keys hash
+to exactly the commitment inside the ID, and only then sends the
+ordinary contact request to the resolved addresses. A record for
+different keys can never resolve for your ID. If the DHT is
+unreachable or the record isn't there yet, the add is queued and your
+daemon retries — and the invite flow below still works, unchanged.
+
+**What DHT discovery does NOT do — plainly:**
+
+- It does **not hide your IP**. It removes *handing out* your IP as
+  the way people add you. The signed record is public data containing
+  the addresses you chose to advertise, anyone who looks up your ID
+  can read them, and a peer you connect to sees your IP as with any
+  direct connection.
+- It does **not punch NAT**. Your daemon still needs at least one
+  reachable advertised address (LAN, port-forwarded public, or a VPN
+  address) for peers to connect to. Discovery finds the address; it
+  can't make an unreachable daemon reachable.
+- It is **not a registry**: there is no username to claim and no
+  directory of users. An ID is unguessable key material — if you
+  don't share it, nobody can look you up, and the mutual-add gate
+  still applies to anyone who does.
+
+The full discovery spec is PROTOCOL.md §12. Discovery can be turned
+off (`config`/settings: `discovery=off`) — you then publish nothing
+and are addable by invite only.
 
 ## Addressing — no lock-in to any network
 
@@ -135,7 +182,8 @@ Tools mirroring the CLI, so any MCP-capable agent can use the relay:
 `account_info`, `my_invite`, `list_contacts`, `search_contacts`,
 `contact_info`, `set_preferred_address`, `set_invite_addresses`,
 `rename_contact`, `remove_contact`, `block_contact`, `unblock_contact`,
-`list_blocked`, `add_contact`, `contact_requests`, `accept_request`,
+`list_blocked`, `add_contact`, `add_contact_by_id`, `contact_requests`,
+`accept_request`,
 `decline_request`, `send_message`, `inbox`, `history`, `export_chat`,
 `get_settings`, `update_settings`, `delete_account`.
 

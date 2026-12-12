@@ -38,13 +38,14 @@ form, and a desktop sidebar page.
 ## What you get
 
 - Tools: `relay_send_message`, `relay_inbox`, `relay_history`,
-  `relay_list_contacts`, `relay_contact_info`,
+  `relay_list_contacts`, `relay_contact_info`, `relay_add_contact`
+  (by Relay ID, invite token, or address — auto-detected),
   `relay_set_preferred_address`, `relay_set_invite_addresses`,
   `relay_contact_requests`, `relay_accept_request`,
   `relay_decline_request`, `relay_block_contact`, `relay_unblock_contact`,
   `relay_rename_contact`, `relay_remove_contact`, `relay_account_info`,
-  `relay_my_invite`, `relay_export_chat`, `relay_get_settings`,
-  `relay_update_settings`.
+  `relay_my_invite` (returns the Relay ID as well as the invite),
+  `relay_export_chat`, `relay_get_settings`, `relay_update_settings`.
 - `/relay [status|inbox|invite|requests|contacts]`.
 - A settings form under Settings → Plugins (name, advertised
   addresses, daemon bind/port, retry interval) — the same settings the

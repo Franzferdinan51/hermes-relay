@@ -62,7 +62,14 @@ def account_info(args, **kwargs):
 
 def my_invite(args, **kwargs):
     return _run(lambda c: {"invite": c.invite_token(),
+                           "relay_id": c.relay_id,
                            "fingerprint": c.identity.fingerprint})
+
+
+def add_contact(args, **kwargs):
+    return _run(lambda c: c.add_contact_any(
+        args.get("relay_id") or args.get("invite") or "",
+        intro=args.get("intro")))
 
 
 def list_contacts(args, **kwargs):
@@ -145,6 +152,7 @@ def update_settings(args, **kwargs):
 HANDLERS = {
     "relay_account_info": account_info,
     "relay_my_invite": my_invite,
+    "relay_add_contact": add_contact,
     "relay_list_contacts": list_contacts,
     "relay_contact_info": contact_info,
     "relay_set_preferred_address": set_preferred_address,
