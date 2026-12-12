@@ -174,16 +174,25 @@ const composerWrapCls =
   'overflow-hidden rounded-[26px] border border-white/10 bg-white/[0.05] shadow-lg transition focus-within:border-white/25'
 const composerInputCls =
   'w-full resize-none bg-transparent px-4 py-3 text-sm text-foreground placeholder:text-(--ui-text-tertiary) focus:outline-none'
-const composerStripCls =
-  'h-[2px] bg-gradient-to-r from-blue-600 via-fuchsia-500 to-amber-400 opacity-80'
 const composerBox = textarea =>
   jsxs('div', {
     className: composerWrapCls,
     children: [
       textarea,
-      jsx('div', { className: composerStripCls })
+      // Inline style, not a utility class: the gradient is the one
+      // piece that must render identically everywhere.
+      jsx('div', {
+        style: {
+          height: 2, opacity: 0.85,
+          background: 'linear-gradient(90deg, #2563eb, #d946ef, #fbbf24)'
+        }
+      })
     ]
   })
+const toBarCls =
+  'flex items-center rounded-full border border-white/10 bg-white/[0.05] px-4 shadow-lg transition focus-within:border-white/25'
+const toInputCls =
+  'w-full bg-transparent py-2.5 text-sm text-foreground placeholder:text-(--ui-text-tertiary) focus:outline-none'
 const bubbleInCls =
   'max-w-[85%] self-start rounded-2xl rounded-bl-md bg-white/[0.07] px-3.5 py-2.5 shadow-sm'
 const bubbleOutCls =
@@ -191,7 +200,7 @@ const bubbleOutCls =
 const bubbleMetaCls =
   'mb-1 flex items-baseline gap-2 text-[11px] text-(--ui-text-tertiary)'
 const convRowCls =
-  'cursor-pointer rounded-2xl border border-transparent px-3.5 py-3 transition hover:bg-white/5'
+  'cursor-pointer rounded-2xl border border-transparent bg-white/[0.03] px-4 py-3 shadow-sm transition hover:bg-white/[0.06]'
 const chipCls =
   'cursor-pointer rounded-full border border-(--ui-stroke-secondary) px-2.5 py-1 text-[11px] transition hover:bg-(--chrome-action-hover)'
 const chipOnCls =
@@ -735,10 +744,13 @@ function RelayPage() {
               children: [
                 jsx('div', { className: sectionTitleCls, children: 'Send a message' }),
                 jsx('label', { className: fieldLabelCls, children: 'To' }),
-                jsx('input', {
-                  className: fieldCls, placeholder: 'pick a contact, or type a name / fingerprint',
-                  value: sendTo, onChange: e => setSendTo(e.target.value),
-                  list: 'relay-contact-list', autoComplete: 'off'
+                jsx('div', {
+                  className: toBarCls,
+                  children: jsx('input', {
+                    className: toInputCls, placeholder: 'pick a contact, or type a name / fingerprint',
+                    value: sendTo, onChange: e => setSendTo(e.target.value),
+                    list: 'relay-contact-list', autoComplete: 'off'
+                  })
                 }),
                 jsx('datalist', {
                   id: 'relay-contact-list',
@@ -753,7 +765,7 @@ function RelayPage() {
                 contactChips(extraTos, setExtraTos),
                 jsx('label', { className: fieldLabelCls, children: 'Message' }),
                 composerBox(jsx('textarea', {
-                  className: composerInputCls, rows: 4, placeholder: 'message (end-to-end encrypted) — paste or drop files to attach them',
+                  className: composerInputCls, rows: 3, placeholder: 'message (end-to-end encrypted) — paste or drop files to attach them',
                   value: sendBody, onChange: e => setSendBody(e.target.value),
                   onPaste: e => {
                     if (e.clipboardData && e.clipboardData.files.length) {
