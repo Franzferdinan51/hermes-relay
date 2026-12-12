@@ -395,3 +395,247 @@ def test_daemon_owner_api_add_by_id(tmp_path):
     finally:
         alice.stop_daemon()
         bob.stop_daemon()
+
+
+# ---------------------------------------------------------------------------
+# Mainline put stage: token harvesting, convergence, seed resolution.
+#
+# Regression coverage for the 2026-12-12 live failure: publish()
+# returned False after ~109 s because _put never sent a single put —
+# the walk's final closest set carried zero write tokens (tokens were
+# only kept from responses the walk happened to collect, and put
+# candidates were chosen purely by distance). These tests run the
+# real MainlineDHT walk/put logic against a fake KRPC network.
+# ---------------------------------------------------------------------------
+
+import socket as _socket
+import struct as _struct
+
+from hermes_relay.discovery import _bencode
+
+
+def _nid(n: int) -> bytes:
+    return n.to_bytes(20, "big")
+
+
+def _nodes_blob(entries):
+    out = b""
+    for nid, host, port in entries:
+        out += nid + _socket.inet_aton(host) + _struct.pack(">H", port)
+    return out
+
+
+class _FakeNet:
+    """A tiny fake Mainline network behind MainlineDHT._query.
+
+    Each node answers find_node/get with its peer list; `get` answers
+    carry a write token unless the node is in `tokenless_gets` (its
+    first `tokenless_gets` get-responses omit the token, like a node
+    whose walk response we never collected one from). A `put` is
+    accepted (and recorded) only with that node's own token."""
+
+    def __init__(self):
+        self.nodes = {}        # addr -> dict(id, peers, puts)
+        self.tokenless_gets = {}   # addr -> remaining tokenless gets
+        self.get_counts = {}
+
+    def add(self, addr, nid, peers=()):
+        self.nodes[addr] = {"id": nid, "peers": list(peers), "puts": []}
+
+    def query(self, addr, q, args):
+        node = self.nodes.get(addr)
+        if node is None:
+            return None
+        if q == "put":
+            if args.get(b"token") == b"tok-" + node["id"][:8]:
+                node["puts"].append(args)
+                return {}
+            return None
+        resp = {b"id": node["id"]}
+        if node["peers"]:
+            resp[b"nodes"] = _nodes_blob(node["peers"])
+        if q == "get":
+            self.get_counts[addr] = self.get_counts.get(addr, 0) + 1
+            if self.tokenless_gets.get(addr, 0) > 0:
+                self.tokenless_gets[addr] -= 1
+            else:
+                resp[b"token"] = b"tok-" + node["id"][:8]
+        return resp
+
+
+def _wire_net(monkeypatch, backend, net, seed_addr):
+    monkeypatch.setattr(
+        MainlineDHT, "_query",
+        lambda self, addr, q, args: net.query(addr, q, args))
+    monkeypatch.setattr(backend, "_seed_addrs", lambda: [seed_addr])
+
+
+def test_put_harvests_tokens_for_tokenless_finalists(monkeypatch):
+    """The regression: finalists with no token from the walk must be
+    asked directly, and the put must then actually be sent."""
+    backend = MainlineDHT(timeout=0.2, deadline=5)
+    target = _nid(7)
+    net = _FakeNet()
+    finalists = []
+    for i, addr in enumerate([("10.0.0.1", 6881), ("10.0.0.2", 6881),
+                              ("10.0.0.3", 6881)]):
+        nid = _nid(100 + i)
+        net.add(addr, nid)
+        finalists.append((nid, addr[0], addr[1], None))
+    monkeypatch.setattr(backend, "_closest",
+                        lambda t, want_values=False: (finalists, []))
+    _wire_net(monkeypatch, backend, net, ("10.0.0.1", 6881))
+    assert backend._put(target, {b"v": b"chunk"}) is True
+    for addr in net.nodes:
+        puts = net.nodes[addr]["puts"]
+        assert len(puts) == 1
+        assert puts[0][b"v"] == b"chunk"
+
+
+def test_put_sends_nothing_when_no_token_anywhere(monkeypatch):
+    """A network of dead/silent nodes: harvest gets nothing, no put
+    is attempted, _put reports failure (the old behaviour differed
+    only in that it never even tried the harvest)."""
+    backend = MainlineDHT(timeout=0.2, deadline=5)
+    target = _nid(7)
+    finalists = [(_nid(100), "10.0.0.1", 6881, None)]
+    monkeypatch.setattr(backend, "_closest",
+                        lambda t, want_values=False: (finalists, []))
+    monkeypatch.setattr(MainlineDHT, "_query",
+                        lambda self, addr, q, args: None)
+    assert backend._put(target, {b"v": b"chunk"}) is False
+
+
+def test_walk_converges_without_burning_the_deadline(monkeypatch):
+    """Once the closest-8 shortlist has been fully queried, the walk
+    stops — it must not sit out the whole deadline (the old walk
+    burned all 25 s every time)."""
+    backend = MainlineDHT(timeout=0.2, deadline=25)
+    target = b"\x00" * 20
+    net = _FakeNet()
+    seed = ("10.9.9.9", 6881)
+    members = [(_nid(i), f"10.0.0.{i}", 6881) for i in range(1, 9)]
+    net.add(seed, _nid(10_000),
+            peers=[(nid, h, p) for nid, h, p in members])
+    for nid, host, port in members:
+        net.add((host, port), nid,
+                peers=[(n2, h2, p2) for n2, h2, p2 in members])
+    _wire_net(monkeypatch, backend, net, seed)
+    started = time.time()
+    nodes, _values = backend._closest(target, want_values=True)
+    elapsed = time.time() - started
+    assert elapsed < 10
+    assert [n[0] for n in nodes[:8]] == [m[0] for m in members]
+    # every finalist was directly queried, so every one carries a
+    # token from its get response — the put stage has something to
+    # work with even before harvesting
+    assert all(tok for _n, _h, _p, tok in nodes[:8])
+
+
+def test_seed_addrs_are_ipv4_only(monkeypatch):
+    """Bootstrap resolution must ask for A records: an IPv6-first
+    answer on a dual-stack resolver previously handed the AF_INET
+    socket an IPv6 tuple and the seed silently never answered."""
+    seen_families = []
+
+    def fake_getaddrinfo(host, port, family=0, type=0, *a, **kw):
+        seen_families.append(family)
+        if family == _socket.AF_INET:
+            return [(_socket.AF_INET, _socket.SOCK_DGRAM, 17, "",
+                     ("192.0.2.1", port))]
+        return [(_socket.AF_INET6, _socket.SOCK_DGRAM, 17, "",
+                 ("2001:db8::1", port, 0, 0)),
+                (_socket.AF_INET, _socket.SOCK_DGRAM, 17, "",
+                 ("192.0.2.1", port))]
+
+    monkeypatch.setattr(_socket, "getaddrinfo", fake_getaddrinfo)
+    backend = MainlineDHT()
+    seeds = backend._seed_addrs()
+    assert seeds and all(":" not in host for host, _p in seeds)
+    assert all(fam == _socket.AF_INET for fam in seen_families)
+
+
+def test_publish_over_fake_net_stores_where_lookup_finds(monkeypatch):
+    """Full stack, no stubs below _query: publish() must store the
+    manifest + chunks on the fake network's nodes and lookup() must
+    reassemble the record from them."""
+    import hashlib
+
+    net = _FakeNet()
+    store = {}   # (node addr, target) -> value bytes
+
+    def net_query(addr, q, args):
+        node = net.nodes.get(addr)
+        if node is None:
+            return None
+        if q == "put":
+            if args.get(b"token") != b"tok-" + node["id"][:8]:
+                return None
+            v = args[b"v"]
+            if b"k" in args:      # mutable: target = sha1(k)
+                store[(addr, hashlib.sha1(args[b"k"]).digest())] = args
+            else:                 # immutable: target = sha1(bencode(v))
+                store[(addr, hashlib.sha1(_bencode(v)).digest())] = v
+            return {}
+        resp = {b"id": node["id"], b"token": b"tok-" + node["id"][:8]}
+        if node["peers"]:
+            resp[b"nodes"] = _nodes_blob(node["peers"])
+        if q == "get":
+            target = args[b"target"]
+            for (a, t), val in store.items():
+                if t == target:
+                    if isinstance(val, dict):
+                        resp[b"v"] = val[b"v"]
+                        resp[b"k"] = val[b"k"]
+                        resp[b"seq"] = val[b"seq"]
+                        resp[b"sig"] = val[b"sig"]
+                    else:
+                        resp[b"v"] = val
+                    break
+        return resp
+
+    target_key = b"\x00" * 20
+    seed = ("10.9.9.9", 6881)
+    members = [(_nid(i), f"10.0.0.{i}", 6881) for i in range(1, 13)]
+    net.add(seed, _nid(10_000), peers=[(n, h, p) for n, h, p in members])
+    for nid, host, port in members:
+        net.add((host, port), nid,
+                peers=[(n2, h2, p2) for n2, h2, p2 in members])
+    monkeypatch.setattr(MainlineDHT, "_query",
+                        lambda self, addr, q, args: net_query(addr, q, args))
+    backend = MainlineDHT(timeout=0.2, deadline=10)
+    monkeypatch.setattr(backend, "_seed_addrs", lambda: [seed])
+    ident = new_identity("Alice")
+    record = build_endpoint_record(ident, ["192.0.2.10:8799"])
+    assert backend.publish(ident, record) is True
+    found = backend.lookup(identity_relay_id(ident))
+    assert found is not None
+    assert found["relay_id"] == record["relay_id"]
+    card = resolve_card(backend, identity_relay_id(ident))
+    assert card is not None
+    assert card["addresses"] == ["192.0.2.10:8799"]
+    _ = target_key
+
+
+def test_walk_skips_dead_shortlist_nodes(monkeypatch):
+    """Around an unpopular target the closest routing-table entries
+    are often stale. The walk must skip dead candidates and converge
+    on the closest LIVE nodes instead of counting the dead ones as
+    done (which is what left live publishes stored on ~nobody)."""
+    backend = MainlineDHT(timeout=0.2, deadline=25)
+    target = b"\x00" * 20
+    net = _FakeNet()
+    seed = ("10.9.9.9", 6881)
+    everyone = [(_nid(i), f"10.0.0.{i}", 6881) for i in range(1, 13)]
+    live = everyone[4:]                      # ids 1-4 are dead
+    net.add(seed, _nid(10_000), peers=everyone)
+    for nid, host, port in live:
+        net.add((host, port), nid, peers=everyone)
+    _wire_net(monkeypatch, backend, net, seed)
+    started = time.time()
+    nodes, _values = backend._closest(target, want_values=True)
+    assert time.time() - started < 10
+    # responders come first: the 8 live nodes lead the result even
+    # though the 4 dead ones are "closer" on paper
+    assert [n[0] for n in nodes[:8]] == [m[0] for m in live]
+    assert all(tok for _n, _h, _p, tok in nodes[:8])

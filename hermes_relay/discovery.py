@@ -431,7 +431,7 @@ class MainlineDHT:
             sock.sendto(packet, addr)
             raw, _ = sock.recvfrom(4096)
             msg, _ = _bdecode(raw)
-            if msg.get(b"y") != b"r":
+            if msg.get(b"y") != b"r" or msg.get(b"t") != tid:
                 return None
             return msg.get(b"r") or {}
         except Exception:
@@ -439,61 +439,125 @@ class MainlineDHT:
         finally:
             sock.close()
 
-    def _closest(self, target: bytes, want_values: bool = False):
+    def _seed_addrs(self):
+        """Bootstrap addresses, IPv4 only. This client speaks UDP/IPv4;
+        an unrestricted getaddrinfo happily returns an AAAA record
+        first on dual-stack resolvers, and those seeds then fail every
+        sendto on the AF_INET socket — silently halving the bootstrap
+        set. Ask for A records explicitly and keep all of them."""
+        seeds = []
+        for host, port in _BOOTSTRAP:
+            try:
+                infos = socket.getaddrinfo(host, port, socket.AF_INET,
+                                           socket.SOCK_DGRAM)
+            except Exception:
+                continue
+            for info in infos:
+                addr = (info[4][0], info[4][1])
+                if addr not in seeds:
+                    seeds.append(addr)
+        return seeds
+
+    def _closest(self, target: bytes, want_values: bool = False,
+                 stop_on_value: bool = False):
         """Iterative find_node/get toward *target*.
 
-        Returns (nodes, values): nodes is a list of
+        Returns (nodes, values): nodes is a list of up to 16
         (node_id, host, port, token) sorted by distance (tokens from
         responses, needed for puts); values collects any BEP 44 `r`
-        dicts that carried a ``v`` (for gets)."""
-        try:
-            seeds = []
-            for host, port in _BOOTSTRAP:
-                try:
-                    for info in socket.getaddrinfo(host, port, 0,
-                                                   socket.SOCK_DGRAM):
-                        seeds.append((info[4][0], info[4][1]))
-                        break
-                except Exception:
-                    continue
-        except Exception:
-            seeds = []
+        dicts that carried a ``v`` (for gets).
+
+        The walk terminates Kademlia-style, with one hard-won
+        refinement: convergence is judged on the closest nodes that
+        actually RESPONDED, not merely those queried. Around an
+        unpopular target the routing-table entries are
+        disproportionately stale — a shortlist can be half dead
+        nodes — and counting dead nodes as "done" stops the walk
+        before it reaches the live nodes that hold (or should hold)
+        the item; that is exactly how the first live publishes ended
+        up stored on almost nobody. So: dead candidates are skipped
+        over, and the walk stops once the 8 closest responders are
+        all queried and nothing unqueried is closer than the 8th of
+        them (or the frontier runs out, or the deadline hits).
+        Queries go out alpha=5 at a time in parallel so a round costs
+        one timeout, not five. With stop_on_value, the walk breaks
+        as soon as any response carries a value — right for immutable
+        gets (content-addressed: any copy is the right copy); mutable
+        gets deliberately do NOT use it, so the highest-seq manifest
+        wins instead of the first one stumbled upon."""
+        from concurrent.futures import ThreadPoolExecutor
         known: dict[bytes, tuple] = {}
+        addr_id: dict[tuple, bytes | None] = {}
+        for addr in self._seed_addrs():
+            addr_id[addr] = None      # id unknown until it answers
         queried: set = set()
+        responded: set = set()
         values: list[dict] = []
         end = time.time() + self.deadline
-        pending = [(host, port, None) for host, port in seeds]
-        while pending and time.time() < end:
-            batch, pending = pending[:3], pending[3:]
-            for host, port, _nid in batch:
-                if (host, port) in queried:
-                    continue
-                queried.add((host, port))
-                args = {b"id": self._node_id, b"target": target}
-                resp = self._query((host, port),
-                                   "get" if want_values else "find_node",
-                                   args)
-                if not resp:
-                    continue
-                nid = resp.get(b"id")
-                if nid and len(nid) == 20:
-                    known[nid] = (nid, host, port, resp.get(b"token"))
-                if resp.get(b"v") is not None:
-                    values.append(resp)
-                nodes = resp.get(b"nodes")
-                if nodes:
-                    for nid2, host2, port2 in _parse_nodes(nodes):
-                        if nid2 not in known and nid2 != self._node_id:
-                            known[nid2] = (nid2, host2, port2, None)
-                            pending.append((host2, port2, nid2))
-            # keep only the 8 closest candidates for the next round
-            ordered = sorted(known.values(),
-                             key=lambda n: _distance(n[0], target))
-            pending = [(h, p, n) for (n, h, p, _t) in ordered
-                       if (h, p) not in queried][:8]
+
+        def probe(addr):
+            args = {b"id": self._node_id, b"target": target}
+            resp = self._query(addr,
+                               "get" if want_values else "find_node",
+                               args)
+            return addr, resp
+
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            while time.time() < end and len(queried) < 128:
+                # Next batch: unqueried addresses, closest first
+                # (addresses whose node id is not yet known — the
+                # bootstrap seeds — go first; we cannot rank them).
+                def rank(addr):
+                    nid = addr_id.get(addr)
+                    return -1 if nid is None else _distance(nid, target)
+
+                frontier = [a for a in addr_id if a not in queried]
+                frontier.sort(key=rank)
+                batch = frontier[:5]
+                if not batch:
+                    break
+                for addr in batch:
+                    queried.add(addr)
+                for addr, resp in pool.map(probe, batch):
+                    if not resp:
+                        continue
+                    responded.add(addr)
+                    nid = resp.get(b"id")
+                    if nid and len(nid) == 20:
+                        known[nid] = (nid, addr[0], addr[1],
+                                      resp.get(b"token"))
+                        addr_id[addr] = nid
+                    if resp.get(b"v") is not None:
+                        values.append(resp)
+                    nodes = resp.get(b"nodes")
+                    if nodes:
+                        for nid2, host2, port2 in _parse_nodes(nodes):
+                            if nid2 != self._node_id \
+                                    and nid2 not in known:
+                                known[nid2] = (nid2, host2, port2, None)
+                                addr_id[(host2, port2)] = nid2
+                if stop_on_value and values:
+                    break
+                # Convergence on live nodes: with >=8 responders, if
+                # every known node closer than the 8th-closest
+                # responder has been queried, the live shortlist can
+                # no longer improve — stop.
+                live = sorted(
+                    (n for n in known.values()
+                     if (n[1], n[2]) in responded),
+                    key=lambda n: _distance(n[0], target))
+                if len(live) >= 8:
+                    kth = _distance(live[7][0], target)
+                    if all(_distance(n[0], target) >= kth
+                           or (n[1], n[2]) in queried
+                           for n in known.values()):
+                        break
         ordered = sorted(known.values(),
                          key=lambda n: _distance(n[0], target))
-        return ordered[:8], values
+        # Responders first: they are the only nodes a put can use or
+        # a get can learn from, whatever the raw distances say.
+        ordered.sort(key=lambda n: (n[1], n[2]) not in responded)
+        return ordered[:16], values
 
     # -- BEP 44 gets --------------------------------------------------------
     def _get_mutable(self, target: bytes):
@@ -519,7 +583,8 @@ class MainlineDHT:
         return best
 
     def _get_immutable(self, target: bytes):
-        _nodes, values = self._closest(target, want_values=True)
+        _nodes, values = self._closest(target, want_values=True,
+                                       stop_on_value=True)
         for resp in values:
             v = resp.get(b"v")
             if isinstance(v, bytes) \
@@ -528,16 +593,58 @@ class MainlineDHT:
         return None
 
     # -- BEP 44 puts --------------------------------------------------------
+    def _harvest_token(self, addr, target: bytes):
+        """Ask one node directly for a write token for *target*.
+
+        BEP 44 tokens are issued per node, bound to the requester's
+        IP, in response to a `get` (or get_peers). Nodes the walk only
+        *learned about* from `nodes` blobs — or that it queried with
+        find_node, whose responses carry no token — hold no token for
+        us, and a put to them is not even attempted by well-behaved
+        code (it would be rejected with error 203). The original
+        client only kept tokens from the responses it happened to
+        collect during the walk and selected its put candidates purely
+        by distance, so on the real network the final closest set
+        routinely carried zero tokens and NOT A SINGLE PUT WAS EVER
+        SENT. Harvesting from each finalist immediately before the put
+        is what libtorrent-style clients effectively do: the put set
+        is the closest nodes, each freshly asked for its token."""
+        resp = self._query(addr, "get",
+                           {b"id": self._node_id, b"target": target})
+        if resp:
+            return resp.get(b"token")
+        return None
+
     def _put(self, target: bytes, args_extra: dict) -> bool:
+        from concurrent.futures import ThreadPoolExecutor
         nodes, _values = self._closest(target, want_values=True)
+        # First pass: keep the tokens the walk already collected.
+        # Second pass: harvest a fresh token from every finalist that
+        # has none (in parallel — a dead finalist costs one timeout,
+        # not one timeout each in series).
+        missing = [(h, p) for _n, h, p, t in nodes if not t]
+        harvested: dict[tuple, bytes] = {}
+        if missing:
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                for addr, token in zip(
+                        missing,
+                        pool.map(lambda a: self._harvest_token(a, target),
+                                 missing)):
+                    if token:
+                        harvested[addr] = token
         ok = False
+        stored = 0
         for nid, host, port, token in nodes:
+            if stored >= 8:
+                break          # k=8 replicas is the BEP 44 convention
+            token = token or harvested.get((host, port))
             if not token:
                 continue
             args = {b"id": self._node_id, b"token": token}
             args.update(args_extra)
             if self._query((host, port), "put", args) is not None:
                 ok = True
+                stored += 1
         return ok
 
     def _put_immutable(self, chunk: bytes) -> bool:
