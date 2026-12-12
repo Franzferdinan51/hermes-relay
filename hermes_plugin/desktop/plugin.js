@@ -46,6 +46,13 @@ const inputCls =
 const btnCls =
   'inline-flex items-center gap-1 rounded-md border border-(--ui-stroke-secondary) px-2.5 py-1 text-xs hover:bg-(--chrome-action-hover)'
 const sectionTitleCls = 'text-xs font-semibold uppercase tracking-wide text-(--ui-text-tertiary)'
+const fieldCls =
+  'w-full rounded-lg border border-(--ui-stroke-secondary) bg-transparent px-3 py-2 text-sm text-foreground focus:border-(--ui-text-tertiary) focus:outline-none'
+const cardCls = 'flex flex-col gap-2.5 rounded-xl border border-(--ui-stroke-secondary) p-3.5'
+const fieldLabelCls = 'text-xs font-medium text-(--ui-text-secondary)'
+const primaryBtnCls =
+  'inline-flex items-center gap-1 rounded-md bg-foreground px-3.5 py-1.5 text-xs font-medium text-background hover:opacity-90'
+const idLineCls = 'font-mono text-[11px] text-(--ui-text-tertiary)'
 
 function RelayPage() {
   const [tab, setTab] = useState('inbox')
@@ -134,7 +141,7 @@ function RelayPage() {
           jsx('div', { className: 'text-base font-semibold', children: 'Hermes Relay' }),
           jsx('div', {
             className: 'text-(--ui-text-tertiary)',
-            children: `${account.name} · ${account.fingerprint}`
+            children: account.name
           })
         ]
       }),
@@ -168,16 +175,8 @@ function RelayPage() {
                 jsx('span', {
                   className: 'font-medium',
                   children: threadData.contact.display || threadData.contact.name
-                }),
-                jsx('span', {
-                  className: 'text-(--ui-text-tertiary)',
-                  children: threadData.contact.fingerprint || ''
                 })
               ]
-            }),
-            jsx('div', {
-              className: 'break-all text-(--ui-text-tertiary)',
-              children: threadData.contact.relay_id || ''
             }),
             threadData.messages.length
               ? threadData.messages.map(m =>
@@ -203,7 +202,7 @@ function RelayPage() {
                 )
               : jsx('div', { className: 'text-(--ui-text-tertiary)', children: 'No messages yet.' }),
             jsx('textarea', {
-              className: inputCls, rows: 3, placeholder: 'reply (end-to-end encrypted)',
+              className: fieldCls, rows: 3, placeholder: 'reply (end-to-end encrypted)',
               value: replyBody, onChange: e => setReplyBody(e.target.value)
             }),
             jsx('button', {
@@ -233,18 +232,9 @@ function RelayPage() {
                       jsxs('div', {
                         className: 'flex justify-between',
                         children: [
-                          jsxs('span', {
+                          jsx('span', {
                             className: m.unread ? 'font-bold' : 'font-medium',
-                            children: [
-                              m.unread ? '● ' : '',
-                              m.peer_name,
-                              m.peer_fingerprint
-                                ? jsx('span', {
-                                    className: 'font-normal text-(--ui-text-tertiary)',
-                                    children: ` · ${m.peer_fingerprint}`
-                                  })
-                                : null
-                            ]
+                            children: (m.unread ? '● ' : '') + m.peer_name
                           }),
                           jsx('span', {
                             className: 'text-(--ui-text-tertiary)',
@@ -252,43 +242,51 @@ function RelayPage() {
                           })
                         ]
                       }),
-                      m.peer_relay_id
-                        ? jsx('div', {
-                            className: 'break-all text-(--ui-text-tertiary)',
-                            children: m.peer_relay_id.slice(0, 44) + '…'
-                          })
-                        : null,
                       jsx('div', {
-                        className: 'truncate',
+                        className: 'truncate text-(--ui-text-secondary)',
                         children: m.preview || '(undecryptable message)'
                       })
                     ]
                   }, m.id)
                 )
               : jsx('div', { className: 'text-(--ui-text-tertiary)', children: 'Inbox empty. When a contact’s agent sends you something, it lands here. Click a message to open the thread.' }),
-            jsx('div', { className: sectionTitleCls, children: 'Send a message' }),
-            jsx('input', {
-              className: inputCls, placeholder: 'contact name / label / fingerprint',
-              value: sendTo, onChange: e => setSendTo(e.target.value)
-            }),
-            jsx('textarea', {
-              className: inputCls, rows: 3, placeholder: 'message (end-to-end encrypted)',
-              value: sendBody, onChange: e => setSendBody(e.target.value)
-            }),
             jsxs('div', {
-              className: 'flex items-center gap-2',
+              className: cardCls,
               children: [
-                jsx('button', {
-                  type: 'button', className: btnCls,
-                  onClick: () =>
-                    act(async () => {
-                      const r = await post('/send', { contact: sendTo, message: sendBody })
-                      setSendStatus(r.status)
-                      setSendBody('')
-                    }),
-                  children: 'Send'
+                jsx('div', { className: sectionTitleCls, children: 'Send a message' }),
+                jsx('label', { className: fieldLabelCls, children: 'To' }),
+                jsx('input', {
+                  className: fieldCls, placeholder: 'pick a contact, or type a name / fingerprint',
+                  value: sendTo, onChange: e => setSendTo(e.target.value),
+                  list: 'relay-contact-list', autoComplete: 'off'
                 }),
-                jsx('span', { className: 'text-(--ui-text-tertiary)', children: sendStatus })
+                jsx('datalist', {
+                  id: 'relay-contact-list',
+                  children: state.contacts.map(c =>
+                    jsx('option', { value: c.display }, c.sign_pub)
+                  )
+                }),
+                jsx('label', { className: fieldLabelCls, children: 'Message' }),
+                jsx('textarea', {
+                  className: fieldCls, rows: 4, placeholder: 'message (end-to-end encrypted)',
+                  value: sendBody, onChange: e => setSendBody(e.target.value)
+                }),
+                jsxs('div', {
+                  className: 'flex items-center justify-end gap-2',
+                  children: [
+                    jsx('span', { className: 'text-(--ui-text-tertiary)', children: sendStatus }),
+                    jsx('button', {
+                      type: 'button', className: primaryBtnCls,
+                      onClick: () =>
+                        act(async () => {
+                          const r = await post('/send', { contact: sendTo, message: sendBody })
+                          setSendStatus(r.status)
+                          setSendBody('')
+                        }),
+                      children: 'Send'
+                    })
+                  ]
+                })
               ]
             })
           ]
@@ -309,10 +307,11 @@ function RelayPage() {
                           jsx('span', { className: 'font-medium', children: c.display }),
                           jsx('span', {
                             className: 'text-(--ui-text-tertiary)',
-                            children: `${c.status} · ${c.fingerprint}`
+                            children: c.status
                           })
                         ]
                       }),
+                      jsx('div', { className: idLineCls, children: c.fingerprint }),
                       jsx('div', {
                         className: 'text-(--ui-text-tertiary)',
                         children: `addresses: ${c.addresses.join(', ')}${c.pinned ? ' (pinned strict)' : ''}`
@@ -390,12 +389,12 @@ function RelayPage() {
                     jsxs('div', {
                       className: 'flex items-baseline justify-between',
                       children: [
-                        jsx('span', { className: 'font-medium', children: r.display }),
-                        jsx('span', { className: 'text-(--ui-text-tertiary)', children: r.fingerprint })
+                        jsx('span', { className: 'font-medium', children: r.display })
                       ]
                     }),
+                    jsx('div', { className: idLineCls, children: r.fingerprint }),
                     r.intro ? jsx('div', { children: `intro: ${r.intro}` }) : null,
-                    r.relay_id ? jsx('div', { className: 'break-all text-(--ui-text-tertiary)', children: r.relay_id }) : null,
+                    r.relay_id ? jsx('div', { className: 'break-all ' + idLineCls, children: r.relay_id }) : null,
                     jsxs('div', {
                       className: 'mt-1 flex gap-1',
                       children: [
