@@ -74,18 +74,31 @@ def _relay_command(*args, **kwargs):
 _NOTIFIER = None
 
 
-def _make_inject(ctx):
+def _make_inject(ctx, *, hermes_home=None, profile_name=None,
+                 local_candidates=None):
     """Build the host-injection callable for the notify watcher.
 
     Uses PluginContext.inject_message — the host's plugin-triggered
-    turn API — once per notify target: keyless for the local target
-    (the host routes it to the profile's open local session), with an
-    origin dict for chat targets. A chat target without a chat_id
-    resolves the platform's Hermes home channel at send time (see
-    home_channel.py); no resolvable home means the injection reports
-    refusal and the watcher retries at poll cadence. Returns None
-    when this host has no inject_message (older Hermes), so the
-    watcher simply never starts."""
+    turn API — once per notify target, with an origin dict for chat
+    targets. A chat target without a chat_id resolves the platform's
+    Hermes home channel at send time (see home_channel.py); no
+    resolvable home means the injection reports refusal and the
+    watcher retries at poll cadence.
+
+    The local target tries, in order: (1) a keyless inject — the
+    host routes it to the profile's attached *classic CLI* session,
+    the only kind its keyless resolver accepts; (2) the key that
+    last worked; (3) this profile's local sessions resolved from
+    the gateway's own session store (see local_sessions.py),
+    newest first, injected by session_key. The keyed path is what
+    reaches desktop-app chats: their sessions are local but not
+    classic-CLI, so keyless refuses them while a keyed inject is
+    admitted as long as the session is live. The winning key is
+    cached; a refused cached key is dropped and resolution runs
+    again. No live local session anywhere means refusal, and the
+    watcher retries quietly at poll cadence. Returns None when
+    this host has no inject_message (older Hermes), so the watcher
+    simply never starts."""
     inject_message = getattr(ctx, "inject_message", None)
     if inject_message is None:
         logger.warning(
@@ -94,6 +107,39 @@ def _make_inject(ctx):
         return None
 
     from .home_channel import resolve_home_channel
+
+    if local_candidates is None:
+        from .home_channel import _hermes_home
+        from .local_sessions import local_session_candidates
+
+        def local_candidates():  # noqa: F811 — the default resolver
+            home = hermes_home if hermes_home is not None \
+                else _hermes_home()
+            profile = profile_name
+            if profile is None:
+                profile = getattr(ctx, "profile_name", None) or "default"
+            return local_session_candidates(home, profile)
+
+    local_key: dict[str, str | None] = {"key": None}
+
+    def inject_local(text: str) -> bool:
+        if inject_message(text):
+            return True  # keyless: a classic CLI session is attached
+        tried: set[str] = set()
+        cached = local_key["key"]
+        if cached:
+            tried.add(cached)
+            if inject_message(text, session_key=cached):
+                return True
+            local_key["key"] = None  # stale — re-resolve below
+        for key in local_candidates():
+            if key in tried:
+                continue
+            tried.add(key)
+            if inject_message(text, session_key=key):
+                local_key["key"] = key
+                return True
+        return False
 
     def inject(text: str, target: dict) -> bool:
         try:
@@ -114,7 +160,7 @@ def _make_inject(ctx):
                 if user_id:
                     origin["user_id"] = user_id
                 return bool(inject_message(text, origin=origin))
-            return bool(inject_message(text))
+            return inject_local(text)
         except Exception as exc:
             logger.debug("hermes-relay notify inject failed: %s", exc)
             return False

@@ -402,6 +402,18 @@ environment (`pip install -e .` from a clone there — not on PyPI yet), then en
   local --notify-target telegram`, repeatable;
   `--notify-targets-clear` resets), or MCP/plugin `update_settings`.
 
+  How the `local` target finds your session: Hermes' keyless
+  injection only routes to an attached *classic CLI* session, which
+  a desktop-app chat is not — so the plugin first tries keyless,
+  then falls back to naming the session explicitly: it reads the
+  gateway's own session store (the `gateway_routing` index in the
+  profile's `state.db`, with the `sessions.json` mirror as backup),
+  picks your profile's most recently active local session — desktop
+  app included — and injects by `session_key`, which the host admits
+  for any live local session of the profile. The working key is
+  cached and re-resolved if the host ever refuses it; with no local
+  session open, the watcher simply retries at poll cadence.
+
   One host opt-in is required, enforced by Hermes itself: add
   `allow_gateway_injection: true` under
   `plugins.entries.hermes-relay` in your Hermes profile config
