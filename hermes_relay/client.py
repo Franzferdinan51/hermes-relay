@@ -1324,6 +1324,35 @@ class RelayClient:
         return [self._enrich_peer(self._present(m))
                 for m in self.store.list_incoming(limit=limit)]
 
+    def conversations_view(self, limit: int = 200):
+        """The desktop Chats list: one row per conversation peer,
+        newest conversation first, built from messages in BOTH
+        directions. inbox_view is incoming-only by design (it backs
+        the unread surfaces) — but a conversation whose latest or
+        only messages are outgoing (a cleared chat re-started, a
+        fresh contact who hasn't replied yet) still exists, and if
+        it isn't listed the user has no way back into the thread.
+        Each row: {peer, peer_name, latest, unread} — latest is the
+        presented newest message with that peer (either direction),
+        unread counts that peer's unread incoming messages inside
+        the scan window."""
+        rows = self.store.list_messages(limit=2000)  # chronological
+        by_peer = {}
+        order = []
+        for m in reversed(rows):  # newest first
+            peer = m["peer"]
+            entry = by_peer.get(peer)
+            if entry is None:
+                latest = self._enrich_peer(self._present(m))
+                entry = by_peer[peer] = {
+                    "peer": peer, "peer_name": latest["peer_name"],
+                    "latest": latest, "unread": 0,
+                }
+                order.append(peer)
+            if m["direction"] == "in" and m["status"] == "unread":
+                entry["unread"] += 1
+        return [by_peer[p] for p in order[:limit]]
+
     def thread(self, query: str, limit: int = 200):
         """One contact's conversation, chronological, presented like
         the inbox view, plus the contact summary for the header."""

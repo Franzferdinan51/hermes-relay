@@ -454,8 +454,11 @@ def state(request: Request) -> dict:
             "blocked": c.list_blocked(),
             "requests": c.list_requests(),
             "inbox": c.inbox_view(limit=200),
+            "conversations": c.conversations_view(limit=200),
         }
         _decorate_media(payload["inbox"], c, request)
+        _decorate_media([cv["latest"] for cv in payload["conversations"]],
+                        c, request)
         return payload
 
     return _call(build)

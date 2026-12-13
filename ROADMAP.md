@@ -265,6 +265,20 @@ first so the history is visible.
   --group` (bulk forms require `--yes`); MCP + plugin
   `relay_delete_messages` with the same three selectors.
 
+### Chats list covers outgoing-only conversations — fixed 2026-12-12
+- [x] **Bug (found by Duckets the same evening deletion shipped):**
+  the desktop Chats list was derived from the incoming-only inbox
+  view, so clearing a conversation and sending a new message left
+  no row to click — the outgoing message never enters the inbox
+  view. Same for messaging a fresh contact who hasn't replied.
+  Fix: `RelayClient.conversations_view()` builds one row per peer
+  from messages in BOTH directions (latest message either way +
+  unread-incoming count), `/state` carries it as `conversations`,
+  and the desktop renders from it (previews prefix outgoing
+  messages with "You: "; the inbox derivation remains as a
+  fallback for older backends). Regression tests:
+  tests/test_conversations.py.
+
 ### Attachment support — shipped 2026-12-12
 - [x] **What shipped:** streamed hybrid-encrypted blobs (1 MiB
   SecretBox frames, per-attachment data key wrapped into the

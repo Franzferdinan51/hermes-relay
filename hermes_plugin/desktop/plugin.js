@@ -389,23 +389,30 @@ function RelayPage() {
 
   const account = state.account
 
-  // The inbox is a conversation list: one row per person, newest
-  // conversation first (state.inbox arrives newest-first, so the first
-  // message seen per peer is their latest). Clicking a row opens the
-  // thread with every message from that person.
-  const conversations = []
-  {
-    const byPeer = new Map()
-    for (const m of state.inbox) {
-      let conv = byPeer.get(m.peer)
-      if (!conv) {
-        conv = { peer: m.peer, peer_name: m.peer_name, latest: m, unread: 0 }
-        byPeer.set(m.peer, conv)
-        conversations.push(conv)
-      }
-      if (m.unread) conv.unread += 1
-    }
-  }
+  // The Chats list: one row per person, newest conversation first.
+  // The backend builds it from messages in BOTH directions
+  // (state.conversations) — deriving it from state.inbox alone hid
+  // every conversation whose latest or only messages are outgoing
+  // (a cleared chat re-started, a fresh contact who hasn't replied
+  // yet). Clicking a row opens the thread with every message from
+  // that person. Fall back to the inbox derivation when the backend
+  // predates the field.
+  const conversations = state.conversations
+    ? state.conversations
+    : (() => {
+        const list = []
+        const byPeer = new Map()
+        for (const m of state.inbox) {
+          let conv = byPeer.get(m.peer)
+          if (!conv) {
+            conv = { peer: m.peer, peer_name: m.peer_name, latest: m, unread: 0 }
+            byPeer.set(m.peer, conv)
+            list.push(conv)
+          }
+          if (m.unread) conv.unread += 1
+        }
+        return list
+      })()
 
   const tabs = [
     ['inbox', `Inbox${account.unread ? ` (${account.unread})` : ''}`],
@@ -806,13 +813,14 @@ function RelayPage() {
                           conv.latest.group
                             ? `👥 ${conv.latest.group.name || 'group'} · `
                             : '',
+                          conv.latest.direction === 'out' ? 'You: ' : '',
                           conv.latest.preview || '(undecryptable message)'
                         ].join('')
                       })
                     ]
                   }, conv.peer)
                 )
-              : jsx('div', { className: 'text-(--ui-text-tertiary)', children: 'No conversations yet. When a contact’s agent sends you something, it lands here. Click a conversation to open the full thread.' }),
+              : jsx('div', { className: 'text-(--ui-text-tertiary)', children: 'No conversations yet. Send a message below, or when a contact’s agent sends you something, it lands here. Click a conversation to open the full thread.' }),
             jsxs('div', {
               className: cardCls,
               onDragOver: e => e.preventDefault(),
