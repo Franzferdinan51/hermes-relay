@@ -244,6 +244,27 @@ first so the history is visible.
   shipped alongside it. A shared group key / membership changes
   are the v2 conversation.
 
+### Leaving groups + local message deletion — shipped 2026-12-12
+- [x] **Leave a group** (the one membership change v1 supports):
+  posts a final "🚪 <name> left the group" fan-out message, then
+  flags the group left locally — it leaves every list/view,
+  sends and history to it raise the usual not-found error, and
+  later copies addressed to it file as plain 1:1 messages (never
+  resurrecting it). No wire change; the other members' records
+  and history are untouched. Surfaces: CLI `group-leave`, MCP
+  `leave_group`, plugin `relay_leave_group`. Design:
+  docs/GROUPS.md "Leaving".
+- [x] **Delete messages — local only**: single messages by id, a
+  whole conversation (both directions), or every message filed
+  under a group. Removes rows from THIS device's store only —
+  nothing retracts copies on contacts' machines (there is no
+  delete on the wire, and the surfaces say so). Attachment
+  ciphertext files die with their last local reference: a blob
+  survives while any surviving message references its hash (blob
+  row or stored outgoing manifest). CLI `delete --id/--contact/
+  --group` (bulk forms require `--yes`); MCP + plugin
+  `relay_delete_messages` with the same three selectors.
+
 ### Attachment support — shipped 2026-12-12
 - [x] **What shipped:** streamed hybrid-encrypted blobs (1 MiB
   SecretBox frames, per-attachment data key wrapped into the

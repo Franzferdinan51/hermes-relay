@@ -1043,8 +1043,11 @@ class RelayClient:
 
     def resolve_group(self, ref: str) -> dict:
         row = self.store.get_group(ref)
-        if row:
+        if row and not row.get("left"):
             return row
+        # store.list_groups already excludes left groups, so a left
+        # group falls through to the not-found error below — after
+        # leaving, a group is gone for sends and views alike.
         matches = [g for g in self.store.list_groups()
                    if g["name"].lower() == (ref or "").lower()]
         if len(matches) == 1:
@@ -1160,6 +1163,67 @@ class RelayClient:
                 marked += self.store.mark_read(msg["id"])
         return {"read": True, "group": group["id"], "marked": marked}
 
+    def leave_group(self, query: str) -> dict:
+        """Leave a group: post one final group message —
+        "🚪 <your name> left the group" — then mark the group left
+        locally. Leaving is local bookkeeping on top of the fan-out
+        model (docs/GROUPS.md): there is no group server to resign
+        from and the other members' copies of the history are
+        untouched. The farewell is a courtesy, not a precondition:
+        if no member is reachable (every send fails), the leave
+        still happens. Afterwards the group vanishes from
+        list_groups, send_group / group_thread raise the usual
+        "no group matches" error, and later copies addressed to
+        the group file as plain 1:1 messages."""
+        self._backfill_groups()
+        group = self.resolve_group(query)
+        announced = False
+        try:
+            result = self.send_group(
+                group["id"],
+                f"🚪 {self.identity.name or 'Someone'}"
+                " left the group")
+            announced = bool(result["sent"])
+        except RelayError:
+            announced = False  # nobody reachable — leave anyway
+        self.store.mark_group_left(group["id"])
+        return {"group": self._present_group(group), "left": True,
+                "announced": announced}
+
+    # ------------------------------------------------------------------
+    # deletion — LOCAL ONLY (see store.delete_messages). Nothing
+    # here retracts copies on contacts' machines: once a message
+    # was delivered, their copy is theirs. Deleting clears this
+    # device's rows, plus attachment ciphertext no surviving local
+    # message references.
+    # ------------------------------------------------------------------
+    def delete_messages(self, ids) -> dict:
+        """Delete specific messages by id from THIS device only.
+        Unknown ids are ignored. Returns how many were deleted."""
+        ids = list(ids or [])
+        deleted = self.store.delete_messages(ids, blob_store=self.blobs)
+        return {"deleted": deleted, "ids": ids}
+
+    def delete_conversation(self, query: str) -> dict:
+        """Delete the whole conversation with one contact (both
+        directions) from THIS device only. The contact itself is
+        not removed."""
+        contact = self.resolve(query)
+        deleted = self.store.delete_conversation(
+            contact["sign_pub"], blob_store=self.blobs)
+        return {"deleted": deleted, "peer": contact["sign_pub"],
+                "contact": contact["display"]}
+
+    def delete_group_messages(self, ref: str) -> dict:
+        """Delete every message filed under a group from THIS
+        device only. The group record itself stays — this clears
+        its history, nothing else."""
+        self._backfill_groups()
+        group = self.resolve_group(ref)
+        deleted = self.store.delete_group_messages(
+            group["id"], blob_store=self.blobs)
+        return {"deleted": deleted, "group": group["id"]}
+
     def _present(self, msg: dict) -> dict:
         contact = self.store.get_contact(msg["peer"])
         inner = None
@@ -1186,20 +1250,28 @@ class RelayClient:
                 if msg["peer"] not in block["members"]:
                     block["members"].append(msg["peer"])
                 existing = self.store.get_group(block["id"])
-                if existing is None:
+                if existing is not None and existing.get("left"):
+                    # We left this group (docs/GROUPS.md): the copy
+                    # files as a plain 1:1 message — it is NOT filed
+                    # under the group, and the group is never
+                    # resurrected by later traffic.
+                    pass
+                elif existing is None:
                     self.store.upsert_group(
                         group_id=block["id"], name=block["name"],
                         members=block["members"], ts=msg["ts"])
                     group_info = {"id": block["id"],
                                   "name": block["name"]}
+                    self.store.set_message_group(msg["id"], block["id"])
                 else:
                     group_info = {"id": existing["id"],
                                   "name": existing["name"]}
-                self.store.set_message_group(msg["id"], block["id"])
+                    self.store.set_message_group(msg["id"], block["id"])
         if group_info is None and msg.get("group_id"):
             row = self.store.get_group(msg["group_id"])
-            group_info = {"id": msg["group_id"],
-                          "name": (row or {}).get("name") or ""}
+            if row is None or not row.get("left"):
+                group_info = {"id": msg["group_id"],
+                              "name": (row or {}).get("name") or ""}
         return {
             "id": msg["id"], "peer": msg["peer"], "peer_name": name,
             "direction": msg["direction"], "ts": msg["ts"],

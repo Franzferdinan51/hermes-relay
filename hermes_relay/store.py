@@ -151,6 +151,16 @@ class Store:
             self.conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_messages_group"
                 " ON messages(group_id, ts)")
+        gcols = {row[1] for row in
+                 self.conn.execute("PRAGMA table_info(groups)")}
+        if "left" not in gcols:
+            # Leaving a group (docs/GROUPS.md) is a local flag: the
+            # record — and the history filed under it — stays in the
+            # store, but the group leaves every list/view and stops
+            # resolving for sends.
+            self.conn.execute(
+                "ALTER TABLE groups ADD COLUMN"
+                " left INTEGER NOT NULL DEFAULT 0")
         self.conn.commit()
 
     def close(self):
@@ -651,14 +661,28 @@ class Store:
         return data
 
     def list_groups(self):
+        """Groups this side still belongs to — left groups are
+        excluded (their record stays for get_group/history joins,
+        but they are gone from every list and view)."""
         rows = self.conn.execute(
-            "SELECT * FROM groups ORDER BY updated_at DESC")
+            "SELECT * FROM groups WHERE left=0 ORDER BY updated_at DESC")
         out = []
         for row in rows:
             data = dict(row)
             data["members"] = json.loads(data["members"] or "[]")
             out.append(data)
         return out
+
+    def mark_group_left(self, group_id: str) -> bool:
+        """Flag a group as left (docs/GROUPS.md). Local-only: the
+        record and its filed history stay; the group stops listing
+        and resolving, and later copies addressed to it file as
+        plain 1:1 messages."""
+        cur = self.conn.execute(
+            "UPDATE groups SET left=1, updated_at=? WHERE id=?",
+            (time.time(), group_id))
+        self.conn.commit()
+        return cur.rowcount > 0
 
     def set_message_group(self, msg_id: str, group_id: str):
         self.conn.execute(
@@ -682,6 +706,114 @@ class Store:
             "SELECT * FROM messages WHERE direction='in'"
             " AND group_id IS NULL ORDER BY ts DESC LIMIT ?", (limit,))
         return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # message deletion — LOCAL ONLY. Deleting removes rows from this
+    # device's store; it cannot retract copies on contacts' machines
+    # (there is no delete on the wire — once delivered, their copy is
+    # theirs). Attachment ciphertext follows its references: a blob
+    # file dies only with the LAST local message referencing its
+    # hash.
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _manifest_blob_ids(raw) -> list:
+        """Blob hashes named by a stored outgoing attachment
+        manifest (the messages.attachments JSON), tolerating junk."""
+        if not raw:
+            return []
+        try:
+            metas = json.loads(raw)
+        except Exception:
+            return []
+        if not isinstance(metas, list):
+            return []
+        return [m["blob"] for m in metas
+                if isinstance(m, dict)
+                and isinstance(m.get("blob"), str) and m["blob"]]
+
+    def _release_blob(self, blob_id, gone: set, blob_store):
+        """Settle one blob after message(s) referencing it died.
+
+        *gone* is the set of message ids just deleted. The blob
+        survives while a surviving message still references its
+        hash — via the blobs-table row pointing at a surviving
+        message, or a surviving outgoing message's stored manifest
+        naming it (the row is re-pointed at that message so the
+        bookkeeping keeps one true anchor). With no reference left,
+        the row goes and — when *blob_store* (a blobs.BlobStore) is
+        given — the ciphertext file goes with it."""
+        row = self.get_blob(blob_id)
+        anchor = None
+        if row and row["msg_id"] and row["msg_id"] not in gone:
+            anchor = row["msg_id"]
+        if anchor is None:
+            for mrow in self.conn.execute(
+                    "SELECT id, attachments FROM messages"
+                    " WHERE attachments IS NOT NULL"):
+                if blob_id in self._manifest_blob_ids(
+                        mrow["attachments"]):
+                    anchor = mrow["id"]
+                    break
+        if anchor is not None:
+            if row and row["msg_id"] != anchor:
+                self.conn.execute(
+                    "UPDATE blobs SET msg_id=? WHERE blob_id=?",
+                    (anchor, blob_id))
+            return
+        if row:
+            self.conn.execute(
+                "DELETE FROM blobs WHERE blob_id=?", (blob_id,))
+        if blob_store is not None:
+            blob_store.delete(blob_id)
+
+    def delete_messages(self, ids, blob_store=None) -> int:
+        """Delete messages by id; returns how many rows were
+        removed (unknown ids are ignored). Attachment rows tied to
+        the deleted messages are settled per _release_blob: a blob
+        file is deleted only when no surviving message references
+        its hash. Pass the account's blobs.BlobStore as *blob_store*
+        to delete files; without one, only rows are removed."""
+        wanted = list(dict.fromkeys(ids or []))
+        if not wanted:
+            return 0
+        marks = ",".join("?" * len(wanted))
+        rows = self.conn.execute(
+            f"SELECT id, attachments FROM messages WHERE id IN ({marks})",
+            wanted).fetchall()
+        existing = [r["id"] for r in rows]
+        if not existing:
+            return 0
+        gone = set(existing)
+        emarks = ",".join("?" * len(existing))
+        candidates = {r[0] for r in self.conn.execute(
+            f"SELECT blob_id FROM blobs WHERE msg_id IN ({emarks})",
+            existing)}
+        for row in rows:
+            candidates.update(self._manifest_blob_ids(row["attachments"]))
+        cur = self.conn.execute(
+            f"DELETE FROM messages WHERE id IN ({emarks})", existing)
+        deleted = cur.rowcount
+        for blob_id in candidates:
+            self._release_blob(blob_id, gone, blob_store)
+        self.conn.commit()
+        return deleted
+
+    def delete_conversation(self, sign_pub: str, blob_store=None) -> int:
+        """Delete every message to/from one peer (both directions,
+        group copies included — they are rows with that peer).
+        Local only; see delete_messages."""
+        ids = [r[0] for r in self.conn.execute(
+            "SELECT id FROM messages WHERE peer=?", (sign_pub,))]
+        return self.delete_messages(ids, blob_store=blob_store)
+
+    def delete_group_messages(self, group_id: str,
+                              blob_store=None) -> int:
+        """Delete every message filed under a group (incoming
+        copies and my own fan-out copies alike). The group record
+        itself stays. Local only; see delete_messages."""
+        ids = [r[0] for r in self.conn.execute(
+            "SELECT id FROM messages WHERE group_id=?", (group_id,))]
+        return self.delete_messages(ids, blob_store=blob_store)
 
     # ------------------------------------------------------------------
     # attachment blob references — the ciphertext FILES live in

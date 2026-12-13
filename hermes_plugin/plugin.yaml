@@ -30,6 +30,8 @@ provides_tools:
   - relay_list_groups
   - relay_send_group
   - relay_group_history
+  - relay_leave_group
+  - relay_delete_messages
   - relay_inbox
   - relay_mark_read
   - relay_download_attachment

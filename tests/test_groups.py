@@ -208,3 +208,85 @@ def test_group_thread_collapses_own_fanout_copies(trio):
     own = [m for m in thread["messages"] if m["direction"] == "out"]
     assert [m["body"] for m in own] == ["one bubble please",
                                         "second bubble"]
+
+
+def _wait_group_body(client, group_id, body, timeout=10):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            thread = client.group_thread(group_id)
+        except RelayError:
+            thread = None
+        if thread and any(m["body"] == body for m in thread["messages"]):
+            return thread
+        time.sleep(0.2)
+    raise AssertionError(f"group message {body!r} never arrived")
+
+
+def test_leave_group_announces_then_marks_left(trio):
+    alice, bob, carol = trio
+    group = alice.client.create_group("Weekend", ["Bob", "Carol"])
+    alice.client.send_group(group["id"], "trail on saturday?")
+    _wait_group_msg(bob.client, group["id"])
+    _wait_group_msg(carol.client, group["id"])
+
+    result = bob.client.leave_group("Weekend")
+    assert result["left"] is True
+    assert result["announced"] is True
+
+    # Gone from Bob's list; the store row stays, flagged left.
+    assert bob.client.list_groups() == []
+    row = bob.client.store.get_group(group["id"])
+    assert row is not None and row["left"]
+
+    # The farewell reached the remaining members, filed in the group.
+    for member in (alice, carol):
+        thread = _wait_group_body(member.client, group["id"],
+                                  "🚪 Bob left the group")
+        farewell = [m for m in thread["messages"]
+                    if m["body"] == "🚪 Bob left the group"]
+        assert farewell[0]["peer_name"] == "Bob"
+        assert farewell[0]["direction"] == "in"
+
+
+def test_send_to_left_group_errors(trio):
+    alice, bob, carol = trio
+    group = alice.client.create_group("Weekend", ["Bob", "Carol"])
+    alice.client.send_group(group["id"], "hi")
+    _wait_group_msg(bob.client, group["id"])
+    bob.client.leave_group(group["id"])
+    with pytest.raises(RelayError):
+        bob.client.send_group(group["id"], "still here?")
+    with pytest.raises(RelayError):
+        bob.client.send_group("Weekend", "still here?")
+    with pytest.raises(RelayError):
+        bob.client.group_thread(group["id"])
+
+
+def test_incoming_copy_for_left_group_files_as_plain_1to1(trio):
+    alice, bob, carol = trio
+    group = alice.client.create_group("Weekend", ["Bob", "Carol"])
+    alice.client.send_group(group["id"], "first")
+    _wait_group_msg(bob.client, group["id"])
+    bob.client.leave_group(group["id"])
+
+    # Alice's roster still includes Bob, so her next group message
+    # fans a copy out to him — on Bob's side it must land as a
+    # plain 1:1 message and never resurrect the group.
+    alice.client.send_group(group["id"], "second — after bob left")
+    deadline = time.time() + 10
+    seen = None
+    while time.time() < deadline:
+        view = bob.client.inbox_view()
+        seen = next((m for m in view
+                     if m["body"] == "second — after bob left"), None)
+        if seen:
+            break
+        time.sleep(0.2)
+    assert seen is not None
+    assert seen["group"] is None
+    assert bob.client.list_groups() == []
+    row = bob.client.store.get_message(seen["id"])
+    assert row["group_id"] is None
+    with pytest.raises(RelayError):
+        bob.client.group_thread(group["id"])

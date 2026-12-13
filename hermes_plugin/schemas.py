@@ -196,6 +196,28 @@ GROUP_HISTORY = _schema(
     "id), chronological, with sender names.",
     {"group": _STR, "limit": {"type": "integer"}}, ["group"])
 
+LEAVE_GROUP = _schema(
+    "relay_leave_group",
+    "Leave a hermes-relay group chat (addressed by group name or "
+    "id). Posts a final '🚪 <name> left the group' message to the "
+    "other members first, then removes the group from this side: "
+    "it leaves the group list, sends and history to it fail, and "
+    "later copies addressed to it arrive as plain 1:1 messages. "
+    "Leaving is local — the other members' copies of the history "
+    "are untouched.",
+    {"group": _STR}, ["group"])
+
+DELETE_MESSAGES = _schema(
+    "relay_delete_messages",
+    "Delete the user's hermes-relay messages from THIS device "
+    "only — deletion is local and cannot retract copies on "
+    "contacts' machines. Give exactly one selector: ids (specific "
+    "message ids), contact (that contact's whole conversation, "
+    "both directions), or group (every message filed under a "
+    "group). Returns how many messages were deleted.",
+    {"ids": {"type": "array", "items": _STR}, "contact": _STR,
+     "group": _STR})
+
 HISTORY = _schema(
     "relay_history",
     "Message history with one contact (or all contacts if omitted).",
@@ -262,6 +284,7 @@ ALL = [
     REMOVE_CONTACT, BLOCK_CONTACT, UNBLOCK_CONTACT, CONTACT_REQUESTS,
     ACCEPT_REQUEST, DECLINE_REQUEST, SEND_MESSAGE, INBOX,
     DOWNLOAD_ATTACHMENT, MARK_READ, SEND_MESSAGE_MULTI, CREATE_GROUP,
-    LIST_GROUPS, SEND_GROUP, GROUP_HISTORY,
+    LIST_GROUPS, SEND_GROUP, GROUP_HISTORY, LEAVE_GROUP,
+    DELETE_MESSAGES,
     HISTORY, EXPORT_CHAT, GET_SETTINGS, UPDATE_SETTINGS,
 ]

@@ -66,6 +66,36 @@ you hold) unless you also remove them, which in v1 means a new
 group. Blocking is about what reaches YOU; it was never a
 group-admin tool, and v1 doesn't pretend otherwise.
 
+## Leaving
+
+Leaving is the one membership change v1 supports, and — like
+everything else here — it is **local**:
+
+- `leave` first posts one final group message,
+  "🚪 <your name> left the group", through the ordinary fan-out
+  path, so the remaining members see the departure in the thread.
+  If no member is reachable, the leave still happens; the farewell
+  is a courtesy, not a precondition.
+- Your side then flags the group **left**: it disappears from the
+  group list, `group-send` / `group-history` fail with the usual
+  "no group matches" error, and the roster you hold stops fanning
+  out.
+- The other members' rosters still include you (their records are
+  theirs), so their group messages keep fanning a copy to you —
+  but on your side those copies now file as **plain 1:1 messages**
+  from the sender. A left group is never resurrected by incoming
+  traffic.
+- History already filed under the group stays in your store (it
+  surfaces in the members' 1:1 threads without the group badge)
+  until you delete it. Deletion is local too: `delete --group`
+  removes every message filed under a group from YOUR device
+  only — likewise `delete --id` / `delete --contact` for single
+  messages and whole conversations. Nothing is ever retracted
+  from another member's machine; there is no delete on the wire.
+- There is no rejoin in v1: coming back means somebody creates a
+  new group (a new id, a fresh roster) — consistent with the
+  fixed-roster rule above.
+
 ## Receipts, read state, history, export
 
 - Delivery receipts are per copy (per member), as in 1:1. The

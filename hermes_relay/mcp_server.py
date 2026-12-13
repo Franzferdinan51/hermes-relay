@@ -174,6 +174,26 @@ TOOLS = [
           {"group": {"type": "string"},
            "limit": {"type": "integer"}},
           ["group"]),
+    _tool("leave_group",
+          "Leave a group chat (by group name or id). Posts a final "
+          "'🚪 <name> left the group' message to the other members, "
+          "then removes the group from this side: it leaves the "
+          "group list, sends/history to it fail, and later copies "
+          "addressed to it arrive as plain 1:1 messages. Leaving is "
+          "local — the other members' copies of the history are "
+          "untouched.",
+          {"group": {"type": "string"}},
+          ["group"]),
+    _tool("relay_delete_messages",
+          "Delete messages from THIS device only — deletion is "
+          "local and cannot retract copies on contacts' machines. "
+          "Give exactly one selector: ids (specific message ids), "
+          "contact (that contact's whole conversation, both "
+          "directions), or group (every message filed under a "
+          "group). Returns how many messages were deleted.",
+          {"ids": {"type": "array", "items": {"type": "string"}},
+           "contact": {"type": "string"},
+           "group": {"type": "string"}}),
     _tool("inbox",
           "Read unread incoming messages (marks them read).",
           {"limit": {"type": "integer"}}),
@@ -435,6 +455,21 @@ class RelayMCPServer:
         if name == "group_history":
             return c.group_thread(args["group"],
                                   limit=int(args.get("limit", 200)))
+        if name == "leave_group":
+            return c.leave_group(args["group"])
+        if name == "relay_delete_messages":
+            ids = args.get("ids")
+            contact = args.get("contact")
+            group = args.get("group")
+            if sum([bool(ids), bool(contact), bool(group)]) != 1:
+                raise RelayError(
+                    "relay_delete_messages needs exactly one selector: "
+                    "ids, contact, or group")
+            if ids:
+                return c.delete_messages(ids)
+            if contact:
+                return c.delete_conversation(contact)
+            return c.delete_group_messages(group)
         if name == "inbox":
             return {"messages": c.inbox(limit=int(args.get("limit", 50)))}
         if name in ("relay_download_attachment", "download_attachment"):

@@ -175,6 +175,27 @@ def group_history(args, **kwargs):
         args["group"], limit=int(args.get("limit", 200))))
 
 
+def leave_group(args, **kwargs):
+    return _run(lambda c: c.leave_group(args["group"]))
+
+
+def delete_messages(args, **kwargs):
+    def _go(c):
+        ids = args.get("ids")
+        contact = args.get("contact")
+        group = args.get("group")
+        if sum([bool(ids), bool(contact), bool(group)]) != 1:
+            raise ValueError(
+                "relay_delete_messages needs exactly one selector: "
+                "ids, contact, or group")
+        if ids:
+            return c.delete_messages(ids)
+        if contact:
+            return c.delete_conversation(contact)
+        return c.delete_group_messages(group)
+    return _run(_go)
+
+
 def history(args, **kwargs):
     return _run(lambda c: {"messages": c.history(
         args.get("contact"), limit=int(args.get("limit", 200)))})
@@ -226,6 +247,8 @@ HANDLERS = {
     "relay_list_groups": list_groups,
     "relay_send_group": send_group,
     "relay_group_history": group_history,
+    "relay_leave_group": leave_group,
+    "relay_delete_messages": delete_messages,
     "relay_inbox": inbox,
     "relay_mark_read": mark_read,
     "relay_download_attachment": download_attachment,

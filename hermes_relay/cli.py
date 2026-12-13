@@ -614,6 +614,18 @@ def cmd_group_send(args):
     return 0 if not result["failed"] else 1
 
 
+def cmd_group_leave(args):
+    client = _client(args)
+    result = client.leave_group(args.group)
+    if args.json:
+        _print(result, True)
+        return 0
+    note = "farewell sent" if result["announced"] else \
+        "no member could be reached for the farewell"
+    print(f"left group {result['group']['name']}  ({note})")
+    return 0
+
+
 def cmd_group_history(args):
     client = _client(args)
     data = client.group_thread(args.group, limit=args.limit)
@@ -654,6 +666,27 @@ def cmd_read(args):
         return 0
     n = result["marked"]
     print(f"marked {n} message{'s' if n != 1 else ''} read")
+    return 0
+
+
+def cmd_delete(args):
+    client = _client(args)
+    if args.id:
+        result = client.delete_messages(args.id)
+    elif not args.yes:
+        print("error: bulk delete (--contact/--group) needs --yes",
+              file=sys.stderr)
+        return 2
+    elif args.contact:
+        result = client.delete_conversation(args.contact)
+    else:
+        result = client.delete_group_messages(args.group)
+    if args.json:
+        _print(result, True)
+        return 0
+    n = result["deleted"]
+    print(f"deleted {n} message{'s' if n != 1 else ''} "
+          "(local only — copies on contacts' machines are unaffected)")
     return 0
 
 
@@ -828,6 +861,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--limit", type=int, default=200)
     p.set_defaults(fn=cmd_group_history)
 
+    p = sub.add_parser("group-leave",
+                       help="leave a group chat (posts a farewell "
+                            "message, then removes the group from "
+                            "this side only)")
+    p.add_argument("group", help="group name or id")
+    p.set_defaults(fn=cmd_group_leave)
+
     p = sub.add_parser("inbox", help="read unread incoming messages")
     p.add_argument("--limit", type=int, default=50)
     p.set_defaults(fn=cmd_inbox)
@@ -847,6 +887,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("contact", nargs="?")
     p.add_argument("--limit", type=int, default=200)
     p.set_defaults(fn=cmd_history)
+
+    p = sub.add_parser("delete",
+                       help="delete messages from THIS device only — "
+                            "deletion is local and cannot retract "
+                            "copies on contacts' machines")
+    sel = p.add_mutually_exclusive_group(required=True)
+    sel.add_argument("--id", action="append", metavar="ID",
+                     help="delete one message by id (repeatable)")
+    sel.add_argument("--contact",
+                     help="delete the whole conversation with a contact")
+    sel.add_argument("--group",
+                     help="delete every message filed under a group")
+    p.add_argument("--yes", action="store_true",
+                   help="confirm a bulk delete (--contact/--group); "
+                        "single --id deletes don't need it")
+    p.set_defaults(fn=cmd_delete)
 
     p = sub.add_parser("export", help="export chats and account info")
     p.add_argument("--format", choices=["json", "text"], default="json")
