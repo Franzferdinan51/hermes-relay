@@ -427,6 +427,12 @@ class DeleteBody(BaseModel):
     confirm: bool = False
 
 
+class MsgDeleteBody(BaseModel):
+    ids: Optional[List[str]] = None      # delete these messages
+    contact: Optional[str] = None        # or this whole 1:1 conversation
+    group_id: Optional[str] = None       # or this group's whole history
+
+
 @router.get("/health")
 def health() -> dict:
     return {"ok": True}
@@ -499,6 +505,28 @@ def group_thread(group_id: str, request: Request) -> dict:
 @router.post("/group/read")
 def group_read(body: GroupTargetBody) -> dict:
     return _call(_client().mark_group_read, body.group_id)
+
+
+@router.post("/group/leave")
+def group_leave(body: GroupTargetBody) -> dict:
+    return _call(_client().leave_group, body.group_id)
+
+
+@router.post("/messages/delete")
+def messages_delete(body: MsgDeleteBody) -> dict:
+    """Local-only message deletion for the desktop page: exactly one
+    of ids / contact / group_id. Clears this machine's store only —
+    delivered copies on contacts' machines are untouched."""
+    client = _client()
+    if body.ids:
+        return _call(client.delete_messages, body.ids)
+    if body.contact:
+        return _call(client.delete_conversation, body.contact)
+    if body.group_id:
+        return _call(client.delete_group_messages, body.group_id)
+    raise HTTPException(
+        status_code=400,
+        detail="delete needs one of: ids, contact, group_id")
 
 
 @router.post("/groups")

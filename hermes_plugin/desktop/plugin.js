@@ -457,6 +457,19 @@ function RelayPage() {
                 jsx('span', {
                   className: 'font-medium',
                   children: threadData.contact.display || threadData.contact.name
+                }),
+                jsx('button', {
+                  type: 'button', className: cn(btnCls, 'ml-auto'),
+                  onClick: () => {
+                    if (window.confirm('Delete this whole conversation from this device? The other person keeps their copy.')) {
+                      act(async () => {
+                        await post('/messages/delete', { contact: threadPeer })
+                        setThreadPeer(null)
+                        setThreadData(null)
+                      })
+                    }
+                  },
+                  children: 'Clear chat'
                 })
               ]
             }),
@@ -476,6 +489,18 @@ function RelayPage() {
                             }),
                             jsx('span', {
                               children: new Date(m.ts * 1000).toLocaleString()
+                            }),
+                            jsx('button', {
+                              type: 'button',
+                              className: 'ml-auto text-(--ui-text-tertiary) transition hover:text-red-400',
+                              title: 'Delete this message (this device only)',
+                              onClick: () =>
+                                act(async () => {
+                                  await post('/messages/delete', { ids: [m.id] })
+                                  const data = await rest(`/thread/${encodeURIComponent(threadPeer)}`)
+                                  setThreadData(data)
+                                }),
+                              children: '✕'
                             })
                           ]
                         }),
@@ -557,6 +582,37 @@ function RelayPage() {
                 jsx('span', {
                   className: 'truncate text-(--ui-text-tertiary)',
                   children: groupData.group.members.map(m => m.name).join(', ')
+                }),
+                jsxs('div', {
+                  className: 'ml-auto flex shrink-0 gap-1',
+                  children: [
+                    jsx('button', {
+                      type: 'button', className: btnCls,
+                      onClick: () => {
+                        if (window.confirm('Delete this group\'s whole history from this device? Members keep their copies.')) {
+                          act(async () => {
+                            await post('/messages/delete', { group_id: threadGroup })
+                            const data = await rest(`/group/${encodeURIComponent(threadGroup)}`)
+                            setGroupData(data)
+                          })
+                        }
+                      },
+                      children: 'Clear history'
+                    }),
+                    jsx('button', {
+                      type: 'button', className: dangerBtnCls,
+                      onClick: () => {
+                        if (window.confirm('Leave this group? A farewell message is sent, the group leaves your list, and future copies arrive as plain 1:1 messages.')) {
+                          act(async () => {
+                            await post('/group/leave', { group_id: threadGroup })
+                            setThreadGroup(null)
+                            setGroupData(null)
+                          })
+                        }
+                      },
+                      children: 'Leave group'
+                    })
+                  ]
                 })
               ]
             }),
@@ -576,6 +632,18 @@ function RelayPage() {
                             }),
                             jsx('span', {
                               children: new Date(m.ts * 1000).toLocaleString()
+                            }),
+                            jsx('button', {
+                              type: 'button',
+                              className: 'ml-auto text-(--ui-text-tertiary) transition hover:text-red-400',
+                              title: 'Delete this message (this device only)',
+                              onClick: () =>
+                                act(async () => {
+                                  await post('/messages/delete', { ids: [m.id] })
+                                  const data = await rest(`/group/${encodeURIComponent(threadGroup)}`)
+                                  setGroupData(data)
+                                }),
+                              children: '✕'
                             })
                           ]
                         }),
