@@ -164,6 +164,18 @@ first so the history is visible.
         the invite flow remains the fast path.
 
 ### Chat-target notifications silently fail for chats the bot has never served (found live 2026-12-12)
+- **FIXED 2026-12-12 (commit 5159019, in main; re-verified
+  2026-12-14):** InboxNotifier takes a `session_check`; a chat
+  target with no committed gateway session is held — nothing marked
+  notified, baseline unconsumed — and the owner gets ONE warning via
+  the local target ("message your bot once"); delivery releases
+  when a session appears and the warning re-arms.
+  `local_sessions.chat_session_exists` reads the gateway routing
+  store (state.db, sessions.json fallback). The related wart below
+  is fixed too: RelayClient re-reads the keyfile when its mtime
+  moves, so notify-target edits no longer need a gateway restart.
+  Regression tests: tests/test_notify_targets.py,
+  tests/test_local_sessions.py. Kept below for the record.
 - **What:** a `chat` notify target (e.g. Telegram home channel) whose
   chat has **no committed human session** on the gateway can never
   receive a notification: the host admits the injection at schedule
@@ -192,6 +204,25 @@ first so the history is visible.
   document the restart requirement in the settings UI.
 
 ### Forward secrecy via one-time prekeys (PQXDH-style)
+- **Design landed 2026-12-14: docs/PREKEYS.md** (design-first, per
+  the standing rule — the GROUPS.md pattern). Decisions in brief:
+  dual-signed prekey bundles (one rotating signed prekey + batches
+  of one-time prekeys, both halves), a new `/v1/prekey-fetch`
+  endpoint for accepted contacts only, v2 key agreement with an
+  ephemeral sender key and HKDF info `hermes-relay/hybrid-kem/v2`,
+  private halves stored in relay.db encrypted under the keyfile's
+  `local_key` (never in the keyfile, so keyfile backups don't
+  resurrect them), hard deletion on consumption, and no silent
+  downgrade to v1 for prekey-capable contacts.
+- **Implementation steps (from the design, each landable):**
+  - [ ] crypto.py: prekey pair generation + v2 encrypt/decrypt
+  - [ ] store.py: `prekeys_own` / `peer_prekeys` tables +
+        `contacts.prekey_capable` migration
+  - [ ] protocol.py: bundle/fetch objects, v2 envelope path
+  - [ ] daemon.py: `/v1/prekey-fetch` + rotation/refill
+  - [ ] client.py: capability pinning + send-path mode selection
+  - [ ] integration tests incl. stolen-keyfile simulation
+  - [ ] PROTOCOL.md §3.1/§5.6/§8/§11 + v2 test vector
 - **What:** contacts exchange batches of signed one-time prekeys
   (X25519 + ML-KEM) via a new protocol object; each message consumes
   one, so a later keyfile compromise doesn't decrypt recorded traffic.
