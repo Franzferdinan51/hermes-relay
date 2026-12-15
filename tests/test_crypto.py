@@ -88,7 +88,6 @@ def test_invite_rejects_garbage_and_classical_only():
     ident = new_identity("A")
     card = ident.public_card(["127.0.0.1:1"])
     del card["mlkem_pub"]
-    import json
     from hermes_relay.crypto import b64e, canonical_json
     token = "hr1_" + b64e(canonical_json(card))
     with pytest.raises(ValueError):

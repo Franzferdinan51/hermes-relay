@@ -14,7 +14,7 @@ from hermes_relay.discovery import (FakeDHT, MainlineDHT, NullDiscovery,
                                     build_endpoint_record,
                                     identity_relay_id, is_relay_id,
                                     normalize_relay_id, parse_relay_id,
-                                    relay_id_from_pubs, resolve_card,
+                                    resolve_card,
                                     verify_endpoint_record)
 from hermes_relay.mcp_server import RelayMCPServer
 

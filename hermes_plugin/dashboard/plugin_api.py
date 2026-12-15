@@ -10,9 +10,7 @@ CLI, the MCP server, and the daemon's own local API.
 # their field types however this file is imported.
 import hashlib
 import hmac
-import mimetypes
 import os
-import re
 import tempfile
 import threading
 import time
