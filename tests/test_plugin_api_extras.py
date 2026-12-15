@@ -35,6 +35,13 @@ def _client_for(mod, peer):
     return TestClient(app, raise_server_exceptions=True)
 
 
+def test_daemon_status_helper_pid_alive(tmp_path):
+    mod = _load_plugin_api()
+    assert mod._pid_alive(os.getpid()) is True
+    assert mod._pid_alive(0) is False
+    assert mod._pid_alive(2 ** 31 - 1) is False
+
+
 def test_state_reports_daemon_and_read_all(tmp_path):
     mod = _load_plugin_api()
     dht = FakeDHT()

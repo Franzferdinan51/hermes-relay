@@ -440,13 +440,51 @@ def health() -> dict:
     return {"ok": True}
 
 
+def _pid_alive(pid: Optional[int]) -> bool:
+    """Cross-platform process-exists check.
+
+    On Windows ``os.kill(pid, 0)`` is not a harmless probe (Windows has no
+    signal 0; CPython may raise OSError instead of answering), so use
+    OpenProcess + GetExitCodeProcess there."""
+    if not pid:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong()
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return False
+                return code.value == STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # exists, owned elsewhere
+    except (OSError, ValueError):
+        return False
+
+
 def _daemon_status(client) -> dict:
     """Cheap daemon liveness snapshot for the page header.
 
-    Reads the CLI pidfile (when present) and, if the process is alive —
-    or if no pidfile exists (launchd runs the daemon without one) — probes
-    /health on the configured bind:port with a short timeout. Everything
-    is defensive: an unknown/busy daemon reads as stopped/unreachable,
+    Reads the CLI pidfile (when present) and probes /health on the
+    configured bind:port with a short timeout. Loopback refusals return
+    instantly, so probing every /state call is cheap. Everything is
+    defensive: an unknown/busy daemon reads as stopped/unreachable,
     never as an error that could break /state."""
     home = Path(client.home)
     port = int(client.keyfile.get("port", 8799))
@@ -454,33 +492,27 @@ def _daemon_status(client) -> dict:
     pid = None
     try:
         raw = (home / "daemon.pid").read_text().strip()
-        pid = int(raw)
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            pid = None
-        except PermissionError:
-            pass  # exists, owned elsewhere
+        candidate = int(raw)
+        if _pid_alive(candidate):
+            pid = candidate
     except (OSError, ValueError):
         pid = None
     probe_host = "127.0.0.1" if bind in ("", "0.0.0.0", "::") else bind
     if ":" in probe_host and not probe_host.startswith("["):
         probe_host = f"[{probe_host}]"
     health = "unknown"
-    if pid is not None or not (home / "daemon.pid").exists():
-        try:
-            import json as _json
-            import urllib.request
-            opener = urllib.request.build_opener(
-                urllib.request.ProxyHandler({}))
-            url = f"http://{probe_host}:{port}/health"
-            with opener.open(url, timeout=0.4) as resp:
-                body = _json.loads(resp.read().decode("utf-8"))
-            health = "ok" if body.get("ok") else "unhealthy"
-        except Exception:
-            health = "unreachable"
-    running = health == "ok" or pid is not None and health == "unknown"
-    return {"running": bool(running), "health": health, "pid": pid,
+    try:
+        import json as _json
+        import urllib.request
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}))
+        url = f"http://{probe_host}:{port}/health"
+        with opener.open(url, timeout=0.4) as resp:
+            body = _json.loads(resp.read().decode("utf-8"))
+        health = "ok" if body.get("ok") else "unhealthy"
+    except Exception:
+        health = "unreachable"
+    return {"running": health == "ok", "health": health, "pid": pid,
             "port": port, "bind": bind}
 
 
