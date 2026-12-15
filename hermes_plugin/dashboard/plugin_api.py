@@ -416,6 +416,8 @@ class SettingsBody(BaseModel):
     bind: Optional[str] = None
     port: Optional[int] = None
     flush_interval_secs: Optional[int] = None
+    discovery: Optional[str] = None
+    discovery_interval_secs: Optional[int] = None
     notify: Optional[str] = None
     notify_poll_secs: Optional[int] = None
     notify_targets: Optional[List[Any]] = None
@@ -438,6 +440,50 @@ def health() -> dict:
     return {"ok": True}
 
 
+def _daemon_status(client) -> dict:
+    """Cheap daemon liveness snapshot for the page header.
+
+    Reads the CLI pidfile (when present) and, if the process is alive —
+    or if no pidfile exists (launchd runs the daemon without one) — probes
+    /health on the configured bind:port with a short timeout. Everything
+    is defensive: an unknown/busy daemon reads as stopped/unreachable,
+    never as an error that could break /state."""
+    home = Path(client.home)
+    port = int(client.keyfile.get("port", 8799))
+    bind = str(client.keyfile.get("bind", "127.0.0.1") or "127.0.0.1")
+    pid = None
+    try:
+        raw = (home / "daemon.pid").read_text().strip()
+        pid = int(raw)
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            pid = None
+        except PermissionError:
+            pass  # exists, owned elsewhere
+    except (OSError, ValueError):
+        pid = None
+    probe_host = "127.0.0.1" if bind in ("", "0.0.0.0", "::") else bind
+    if ":" in probe_host and not probe_host.startswith("["):
+        probe_host = f"[{probe_host}]"
+    health = "unknown"
+    if pid is not None or not (home / "daemon.pid").exists():
+        try:
+            import json as _json
+            import urllib.request
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}))
+            url = f"http://{probe_host}:{port}/health"
+            with opener.open(url, timeout=0.4) as resp:
+                body = _json.loads(resp.read().decode("utf-8"))
+            health = "ok" if body.get("ok") else "unhealthy"
+        except Exception:
+            health = "unreachable"
+    running = health == "ok" or pid is not None and health == "unknown"
+    return {"running": bool(running), "health": health, "pid": pid,
+            "port": port, "bind": bind}
+
+
 @router.get("/state")
 def state(request: Request) -> dict:
     c = _client()
@@ -446,6 +492,7 @@ def state(request: Request) -> dict:
         payload = {
             "account": c.account_info(),
             "settings": c.get_settings(),
+            "daemon": _daemon_status(c),
             "invite": c.invite_token(),
             "relay_id": c.relay_id,
             "pending_lookups": c.pending_lookups(),
@@ -694,11 +741,31 @@ def read(body: IdBody) -> dict:
     return {"read": True}
 
 
+@router.post("/inbox/read-all")
+def read_all() -> dict:
+    """Mark every unread incoming message read (local bookkeeping only)."""
+    return _call(_client().mark_read, all=True)
+
+
+@router.post("/lookups/cancel")
+def cancel_lookup(body: TargetBody) -> dict:
+    """Cancel a queued add-by-ID / add-by-address lookup."""
+    return {"cancelled": bool(_call(_client().cancel_lookup, body.target))}
+
+
+@router.post("/resend")
+def resend_request(body: ContactBody) -> dict:
+    """Re-send a pending outgoing contact request."""
+    return _call(_client().resend_request, body.contact)
+
+
 @router.post("/settings")
 def settings(body: SettingsBody) -> dict:
     return _call(_client().update_settings, name=body.name,
                  addresses=body.addresses, bind=body.bind, port=body.port,
                  flush_interval_secs=body.flush_interval_secs,
+                 discovery=body.discovery,
+                 discovery_interval_secs=body.discovery_interval_secs,
                  notify=body.notify,
                  notify_poll_secs=body.notify_poll_secs,
                  notify_targets=body.notify_targets,

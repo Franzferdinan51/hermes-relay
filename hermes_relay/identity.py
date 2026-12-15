@@ -55,6 +55,42 @@ def account_exists() -> bool:
     return keyfile_path().exists()
 
 
+def _write_keyfile(path: Path, data: dict) -> None:
+    """Atomically replace *path* with *data* at mode 0600.
+
+    Writes the whole payload in a loop (os.write may be short), fsyncs the
+    temp file, then renames it into place so a crash can never leave a torn
+    keyfile. Shared by every keyfile writer (create, PQ upgrade, settings
+    updates).
+    """
+    payload = json.dumps(data, indent=2).encode("utf-8")
+    tmp = path.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        view = memoryview(payload)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("short write to keyfile")
+            view = view[written:]
+        try:
+            os.fsync(fd)
+        except OSError:
+            pass
+    except BaseException:
+        try:
+            os.close(fd)
+        finally:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        raise
+    os.close(fd)
+    os.replace(tmp, path)
+    os.chmod(path, 0o600)
+
+
 def save_identity(identity: Identity, *, addresses=None,
                   port: int = 8799, bind: str = "127.0.0.1") -> Path:
     return save_identity_at(data_home(), identity, addresses=addresses,
@@ -97,15 +133,7 @@ def save_identity_at(home, identity: Identity, *, addresses=None,
         # Store-and-forward retry cadence for the daemon's outbox flush.
         "flush_interval_secs": 20,
     }
-    # Write to a temp file then rename, so a crash can't leave a torn keyfile.
-    tmp = path.with_suffix(".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, json.dumps(data, indent=2).encode("utf-8"))
-    finally:
-        os.close(fd)
-    os.replace(tmp, path)
-    os.chmod(path, 0o600)
+    _write_keyfile(path, data)
     return path
 
 
@@ -144,15 +172,7 @@ def _ensure_pq_material(home: Path, data: dict) -> dict:
         "mlkem_pub": b64e(mlkem_pk), "mlkem_secret": b64e(mlkem_sk),
         "mldsa_pub": b64e(mldsa_pk), "mldsa_secret": b64e(mldsa_sk),
     })
-    path = home / KEYFILE
-    tmp = path.with_suffix(".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, json.dumps(data, indent=2).encode("utf-8"))
-    finally:
-        os.close(fd)
-    os.replace(tmp, path)
-    os.chmod(path, 0o600)
+    _write_keyfile(home / KEYFILE, data)
     return data
 
 
@@ -196,15 +216,7 @@ def update_keyfile_at(home, **fields) -> dict:
         addrs = [a for a in (fields["addresses"] or []) if a]
         data["addresses"] = addrs
         data["address"] = addrs[0] if addrs else ""
-    path = home / KEYFILE
-    tmp = path.with_suffix(".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, json.dumps(data, indent=2).encode("utf-8"))
-    finally:
-        os.close(fd)
-    os.replace(tmp, path)
-    os.chmod(path, 0o600)
+    _write_keyfile(home / KEYFILE, data)
     return data
 
 
@@ -234,13 +246,5 @@ def update_keyfile(**fields) -> dict:
     preserving keys."""
     data = load_keyfile()
     _apply_fields(data, fields, SETTINGS_FIELDS)
-    path = keyfile_path()
-    tmp = path.with_suffix(".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, json.dumps(data, indent=2).encode("utf-8"))
-    finally:
-        os.close(fd)
-    os.replace(tmp, path)
-    os.chmod(path, 0o600)
+    _write_keyfile(keyfile_path(), data)
     return data

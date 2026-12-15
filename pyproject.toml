@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hermes-relay"
-version = "0.1.0"
+version = "0.2.0"
 description = "Decentralized, end-to-end-encrypted agent-to-agent messaging for Hermes — no central server, mutual-add contacts, local-only accounts."
 readme = "README.md"
 license = { text = "MIT" }

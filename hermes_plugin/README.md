@@ -39,6 +39,29 @@ form, and a desktop sidebar page.
 
 ## What you get
 
+- **Desktop page (`/hermes-relay`)** — a native-feeling chat client built
+  on the Hermes plugin UI kit:
+  - **Chats**: searchable conversation list (unread-only filter), group
+    rows, and a master–detail thread view with day separators, bubbles,
+    per-message copy/delete, image/video/audio/file previews, drag-drop
+    and paste attachments, and Enter-to-send replies that auto-refresh
+    every 4 s.
+  - **Start a conversation** composer (1:1 or multi-recipient), plus
+    group creation and group threads (send, clear history, leave).
+  - **Contacts**: add by Relay ID / invite token / address with paste
+    detection, pending DHT lookups with cancel, searchable contact cards,
+    inline manage panel (preferred address + strict pin, rename,
+    resend request, block, remove) and blocked list with unblock.
+  - **Requests**: accept / decline / block incoming contact requests with
+    intro previews, fingerprints and Relay IDs.
+  - **Settings**: dirty-tracked form (polling never clobbers edits) for
+    profile, addresses, daemon bind/port, retry/discovery intervals,
+    DHT discovery on/off, notification switches (local + Telegram),
+    limits; plus Relay ID / invite copy buttons, JSON export to
+    clipboard, and a two-step danger zone for account deletion.
+  - **At a glance**: header daemon health pill and unread badge, a
+    status-bar chip (daemon dot + unread count, click opens Relay) and a
+    ⌘K command (“Open Hermes Relay”).
 - Tools: `relay_send_message`, `relay_inbox`, `relay_mark_read`
   (mark messages read by id, by contact, or all — local-only, no
   read receipts), `relay_history`,

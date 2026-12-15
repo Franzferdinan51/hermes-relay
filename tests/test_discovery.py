@@ -187,9 +187,12 @@ def test_mainline_manifest_uses_bencode_targets(monkeypatch):
     ident = new_identity("Alice")
     record = build_endpoint_record(ident, ["192.0.2.10:8799"])
     assert backend.publish(ident, record)
-    raw = canonical_json(record)
-    chunks = [raw[i:i + 900] for i in range(0, len(raw), 900)]
-    assert b"".join(stored) == raw
+    body = canonical_json(record)
+    # Chunk puts run in parallel (each routes to a different part of
+    # the DHT), so arrival order is not chunk order — compare as a
+    # set of bytes, not a concatenation.
+    chunks = [body[i:i + 900] for i in range(0, len(body), 900)]
+    assert sorted(stored) == sorted(chunks)
     assert manifest_seen[b"h"] == b"".join(
         _immutable_target(c) for c in chunks)
     assert manifest_seen[b"n"] == len(chunks)

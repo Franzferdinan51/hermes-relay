@@ -50,7 +50,13 @@ def test_status_reports_health_on_specific_bind(tmp_path, capsys):
                        port=0, bind="127.0.0.2")
     daemon = RelayDaemon(home, host="127.0.0.2", port=0,
                          discovery=NullDiscovery())
-    server = daemon.start()
+    try:
+        server = daemon.start()
+    except OSError as exc:
+        # macOS has no 127.0.0.2 alias configured out of the box
+        # (EADDRNOTAVAIL); the probe logic is still covered by the
+        # parametrized _health_probe_host tests above.
+        pytest.skip(f"loopback alias 127.0.0.2 unbindable here: {exc}")
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:

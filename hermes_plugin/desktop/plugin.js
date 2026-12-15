@@ -6,8 +6,9 @@
  * then run "Reload desktop plugins" from ⌘K in the desktop app.
  * (Folder name must equal the plugin id: hermes-relay.)
  *
- * Contributes a full page at /hermes-relay plus a sidebar nav row.
- * Data comes from the plugin's own Python backend
+ * Contributes a full page at /hermes-relay, a sidebar nav row, a
+ * status-bar chip (daemon health + unread count), and a palette
+ * command. Data comes from the plugin's own Python backend
  * (hermes_plugin/dashboard/plugin_api.py, mounted at
  * /api/plugins/hermes-relay) via ctx.rest — which in turn drives the
  * local hermes-relay account on this machine. Nothing here talks to
@@ -17,11 +18,18 @@
  * Only @hermes/plugin-sdk and react imports resolve.
  */
 
-import { cn, host, ROUTES_AREA, SIDEBAR_NAV_AREA } from '@hermes/plugin-sdk'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import * as sdk from '@hermes/plugin-sdk'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
+const {
+  host, ROUTES_AREA, SIDEBAR_NAV_AREA, PALETTE_AREA, STATUSBAR_AREAS,
+  Button, Badge, Input, Textarea, Switch, SegmentedControl, SearchField,
+  CopyButton, EmptyState, Codicon, Separator, cn, relativeTime
+} = sdk
+
 const ID = 'hermes-relay'
+const PATH = '/hermes-relay'
 
 /** Direct URL of a plugin-API route on the gateway serving this page.
  * FALLBACK ONLY for media: browser-native loads (<img>, <video>, a
@@ -33,102 +41,6 @@ const ID = 'hermes-relay'
  * backends that don't mint one. */
 function apiUrl(path) {
   return `/api/plugins/hermes-relay${path}`
-}
-
-function fmtSize(bytes) {
-  if (!bytes && bytes !== 0) return ''
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
-}
-
-/**
- * XSS-safe light rich text: **bold**, *italic*, `code`, [label](url)
- * and bare http(s) links. Everything is built as React text/element
- * nodes — React escapes text children, and no raw HTML is ever
- * injected — so a hostile message body cannot smuggle markup in.
- * Only http/https URLs become links.
- */
-function renderRich(text) {
-  const src = String(text || '')
-  const pattern = /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(\*[^*\n]+\*)|(\[[^\]\n]+\]\((https?:\/\/[^)\s]+)\))|((?:https?:\/\/)[^\s<]+)/g
-  const out = []
-  let last = 0
-  let key = 0
-  let match
-  const pushText = chunk => {
-    if (!chunk) return
-    // Preserve line breaks without innerHTML: split into spans + <br>.
-    chunk.split('\n').forEach((line, i, arr) => {
-      if (line) out.push(line)
-      if (i < arr.length - 1) out.push(jsx('br', {}, `br-${key++}`))
-    })
-  }
-  while ((match = pattern.exec(src)) !== null) {
-    pushText(src.slice(last, match.index))
-    const [whole, code, bold, italic, mdLink, mdUrl, bareUrl] = match
-    if (code) {
-      out.push(jsx('code', {
-        className: 'rounded bg-(--ui-surface-secondary) px-1 font-mono text-[12px]',
-        children: code.slice(1, -1)
-      }, `k-${key++}`))
-    } else if (bold) {
-      out.push(jsx('strong', { children: bold.slice(2, -2) }, `k-${key++}`))
-    } else if (italic) {
-      out.push(jsx('em', { children: italic.slice(1, -1) }, `k-${key++}`))
-    } else if (mdLink) {
-      const label = mdLink.slice(1, mdLink.indexOf(']'))
-      out.push(jsx('a', {
-        href: mdUrl, target: '_blank', rel: 'noreferrer',
-        className: 'underline', children: label
-      }, `k-${key++}`))
-    } else if (bareUrl) {
-      out.push(jsx('a', {
-        href: bareUrl, target: '_blank', rel: 'noreferrer',
-        className: 'underline', children: bareUrl
-      }, `k-${key++}`))
-    }
-    last = match.index + whole.length
-  }
-  pushText(src.slice(last))
-  return out
-}
-
-/** One attachment inside a thread message: inline image/video/audio
- * when it has arrived, a download chip for other types, a muted note
- * when the blob hasn't landed (or was collected). The src is the
- * media_url from the payload — a host file-ticket URL the backend
- * minted for the decrypted file, since a browser-native load can't
- * send the host's auth header and the host gate honors only its own
- * path-bound tickets as a URL credential. */
-function AttachmentView({ message, att }) {
-  const url = att.media_url || apiUrl(`/attachment/${encodeURIComponent(message.id)}/${encodeURIComponent(att.id)}`)
-  if (att.state !== 'ready') {
-    return jsx('div', {
-      className: 'text-(--ui-text-tertiary)',
-      children: `📎 ${att.name} (${fmtSize(att.size)}) — not downloaded yet`
-    })
-  }
-  if ((att.mime || '').startsWith('image/')) {
-    return jsx('img', {
-      src: url, alt: att.name,
-      className: 'max-h-96 max-w-full rounded-md border border-(--ui-stroke-secondary)'
-    })
-  }
-  if ((att.mime || '').startsWith('video/')) {
-    return jsx('video', {
-      src: url, controls: true,
-      className: 'max-h-96 max-w-full rounded-md border border-(--ui-stroke-secondary)'
-    })
-  }
-  if ((att.mime || '').startsWith('audio/')) {
-    return jsx('audio', { src: url, controls: true, className: 'w-full' })
-  }
-  return jsx('a', {
-    href: url, download: att.name, className: btnCls,
-    children: `📎 ${att.name} (${fmtSize(att.size)})`
-  })
 }
 
 /** Set in register(); components read it imperatively. */
@@ -149,115 +61,411 @@ function errText(error) {
   return (match ? match[1] : raw).replace(/^Error:\s*/, '').slice(0, 300)
 }
 
-const inputCls =
-  'w-full rounded-xl border border-transparent bg-white/[0.06] px-3 py-2 text-sm text-foreground shadow-inner placeholder:text-(--ui-text-tertiary) focus:border-(--ui-text-tertiary) focus:outline-none'
-const btnCls =
-  'inline-flex items-center gap-1 rounded-full border border-(--ui-stroke-secondary) px-3 py-1 text-xs transition hover:bg-(--chrome-action-hover)'
-const sectionTitleCls = 'text-xs font-semibold uppercase tracking-wide text-(--ui-text-tertiary)'
-const fieldCls =
-  'w-full rounded-2xl border border-transparent bg-white/[0.06] px-3.5 py-2.5 text-sm text-foreground shadow-inner placeholder:text-(--ui-text-tertiary) focus:border-(--ui-text-tertiary) focus:outline-none'
-const cardCls = 'flex flex-col gap-2.5 rounded-2xl border border-transparent bg-white/[0.03] p-4 shadow-sm'
-const fieldLabelCls = 'text-xs font-medium text-(--ui-text-secondary)'
-const primaryBtnCls =
-  'inline-flex items-center gap-1 rounded-full bg-foreground px-4 py-1.5 text-xs font-medium text-background transition hover:opacity-90'
-const idLineCls = 'font-mono text-[11px] text-(--ui-text-tertiary)'
-// Contacts / Requests / Settings surfaces — same language as the
-// inbox: soft filled cards instead of hairline boxes, dark inset
-// blocks for IDs and invites, pill rows for toggles.
-const rowCardCls =
-  'flex flex-col gap-1.5 rounded-2xl border border-transparent bg-white/[0.03] px-4 py-3 shadow-sm'
-const preCls =
-  'whitespace-pre-wrap break-all rounded-xl bg-black/25 px-3.5 py-2.5 font-mono text-[11px] leading-relaxed text-(--ui-text-secondary)'
-const checkRowCls =
-  'flex items-center gap-2.5 rounded-xl bg-white/[0.03] px-3.5 py-2.5 text-sm'
-const dangerBtnCls =
-  'inline-flex items-center gap-1 self-start rounded-full bg-red-500/15 px-3.5 py-1.5 text-xs font-medium text-red-300 transition hover:bg-red-500/25'
-const dangerCardCls =
-  'flex flex-col gap-2.5 rounded-2xl border border-red-500/20 bg-red-500/[0.04] p-4 shadow-sm'
-// Chat surfaces: a soft panel for the message list, and bubbles —
-// incoming neutral-left, outgoing tinted-right — instead of the old
-// full-width hairline boxes (hard on the eyes, no sense of who said
-// what at a glance).
-const threadPanelCls =
-  'flex flex-col gap-2.5 rounded-2xl bg-white/[0.02] p-3.5'
-// The send box, modelled on the Hermes composer's bar: a definite
-// dark fill with a soft edge and the gradient underline — visible
-// as a surface, not a hairline outline.
-const composerWrapCls =
-  'overflow-hidden rounded-[26px] border border-white/10 bg-white/[0.05] shadow-lg transition focus-within:border-white/25'
-const composerInputCls =
-  'w-full resize-none bg-transparent px-4 py-3 text-sm text-foreground placeholder:text-(--ui-text-tertiary) focus:outline-none'
-const composerBox = textarea =>
-  jsxs('div', {
-    className: composerWrapCls,
+function toast(kind, message) {
+  try {
+    host.notify({ kind, message })
+  } catch (e) { /* notifications unavailable */ }
+}
+
+// ---------------------------------------------------------------------------
+// formatting helpers
+// ---------------------------------------------------------------------------
+
+function fmtSize(bytes) {
+  if (!bytes && bytes !== 0) return ''
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
+}
+
+function sameDay(a, b) {
+  const da = new Date(a * 1000)
+  const db = new Date(b * 1000)
+  return da.getFullYear() === db.getFullYear() &&
+    da.getMonth() === db.getMonth() && da.getDate() === db.getDate()
+}
+
+function dayStart(ts) {
+  const d = new Date(ts * 1000)
+  d.setHours(0, 0, 0, 0)
+  return d.getTime() / 1000
+}
+
+function dayLabel(ts) {
+  const now = Date.now() / 1000
+  if (sameDay(ts, now)) return 'Today'
+  if (sameDay(ts, now - 86400)) return 'Yesterday'
+  const d = new Date(ts * 1000)
+  return d.toLocaleDateString(undefined, {
+    weekday: 'short', month: 'short', day: 'numeric'
+  })
+}
+
+function fmtTime(ts) {
+  if (!ts) return ''
+  const d = new Date(ts * 1000)
+  const now = Date.now() / 1000
+  if (sameDay(ts, now)) {
+    return d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
+  }
+  if (sameDay(ts, now - 86400)) {
+    return `Yesterday ${d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}`
+  }
+  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
+}
+
+function fmtFull(ts) {
+  return ts ? new Date(ts * 1000).toLocaleString() : ''
+}
+
+function initials(name) {
+  const parts = String(name || '?').trim().split(/\s+/).filter(Boolean)
+  if (!parts.length) return '?'
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase()
+  return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase()
+}
+
+function hueFor(text) {
+  let h = 0
+  const s = String(text || '')
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0
+  return h % 360
+}
+
+function shortId(id) {
+  const s = String(id || '')
+  if (s.length <= 22) return s
+  return `${s.slice(0, 10)}…${s.slice(-8)}`
+}
+
+// ---------------------------------------------------------------------------
+// rich text & attachments
+// ---------------------------------------------------------------------------
+
+/**
+ * XSS-safe light rich text: **bold**, *italic*, `code`, [label](url)
+ * and bare http(s) links. Everything is built as React text/element
+ * nodes — React escapes text children, and no raw HTML is ever
+ * injected — so a hostile message body cannot smuggle markup in.
+ * Only http/https URLs become links.
+ */
+function renderRich(text) {
+  const src = String(text || '')
+  const pattern = /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(\*[^*\n]+\*)|(\[[^\]\n]+\]\((https?:\/\/[^)\s]+)\))|((?:https?:\/\/)[^\s<]+)/g
+  const out = []
+  let last = 0
+  let key = 0
+  let match
+  const pushText = chunk => {
+    if (!chunk) return
+    chunk.split('\n').forEach((line, i, arr) => {
+      if (line) out.push(line)
+      if (i < arr.length - 1) out.push(jsx('br', {}, `br-${key++}`))
+    })
+  }
+  while ((match = pattern.exec(src)) !== null) {
+    pushText(src.slice(last, match.index))
+    const [whole, code, bold, italic, mdLink, mdUrl, bareUrl] = match
+    if (code) {
+      out.push(jsx('code', {
+        className: 'rounded bg-(--ui-bg-tertiary) px-1 py-px font-mono text-[11px]',
+        children: code.slice(1, -1)
+      }, `k-${key++}`))
+    } else if (bold) {
+      out.push(jsx('strong', { children: bold.slice(2, -2) }, `k-${key++}`))
+    } else if (italic) {
+      out.push(jsx('em', { children: italic.slice(1, -1) }, `k-${key++}`))
+    } else if (mdLink) {
+      const label = mdLink.slice(1, mdLink.indexOf(']'))
+      out.push(jsx('a', {
+        href: mdUrl, target: '_blank', rel: 'noreferrer',
+        className: 'underline underline-offset-2', children: label
+      }, `k-${key++}`))
+    } else if (bareUrl) {
+      out.push(jsx('a', {
+        href: bareUrl, target: '_blank', rel: 'noreferrer',
+        className: 'underline underline-offset-2', children: bareUrl
+      }, `k-${key++}`))
+    }
+    last = match.index + whole.length
+  }
+  pushText(src.slice(last))
+  return out
+}
+
+function AttachmentView({ message, att }) {
+  const url = att.media_url || apiUrl(`/attachment/${encodeURIComponent(message.id)}/${encodeURIComponent(att.id)}`)
+  if (att.state !== 'ready') {
+    return jsxs('div', {
+      className: 'flex items-center gap-1.5 rounded-lg border border-dashed border-(--ui-stroke-secondary) px-2.5 py-2 text-xs text-(--ui-text-tertiary)',
+      children: [
+        jsx(Codicon, { name: 'cloud-download', size: 13 }),
+        `${att.name} (${fmtSize(att.size)}) — not downloaded yet`
+      ]
+    })
+  }
+  const mime = att.mime || ''
+  if (mime.startsWith('image/')) {
+    return jsx('img', {
+      src: url, alt: att.name,
+      className: 'max-h-96 max-w-full rounded-xl border border-(--ui-stroke-secondary) object-contain'
+    })
+  }
+  if (mime.startsWith('video/')) {
+    return jsx('video', {
+      src: url, controls: true,
+      className: 'max-h-96 max-w-full rounded-xl border border-(--ui-stroke-secondary)'
+    })
+  }
+  if (mime.startsWith('audio/')) {
+    return jsx('audio', { src: url, controls: true, className: 'w-full' })
+  }
+  return jsxs('a', {
+    href: url, download: att.name,
+    className: 'inline-flex w-fit items-center gap-2 rounded-lg border border-(--ui-stroke-secondary) bg-(--ui-bg-tertiary) px-3 py-2 text-xs transition hover:bg-(--chrome-action-hover)',
     children: [
-      textarea,
-      // Inline style, not a utility class: the gradient is the one
-      // piece that must render identically everywhere.
-      jsx('div', {
-        style: {
-          height: 2, opacity: 0.85,
-          background: 'linear-gradient(90deg, #2563eb, #d946ef, #fbbf24)'
-        }
-      })
+      jsx(Codicon, { name: 'file', size: 14 }),
+      jsx('span', { className: 'max-w-[240px] truncate', children: att.name }),
+      jsx('span', { className: 'text-(--ui-text-tertiary)', children: fmtSize(att.size) })
     ]
   })
-const toBarCls =
-  'flex items-center rounded-full border border-white/10 bg-white/[0.05] px-4 shadow-lg transition focus-within:border-white/25'
-const toInputCls =
-  'w-full bg-transparent py-2.5 text-sm text-foreground placeholder:text-(--ui-text-tertiary) focus:outline-none'
-const bubbleInCls =
-  'max-w-[85%] self-start rounded-2xl rounded-bl-md bg-white/[0.07] px-3.5 py-2.5 shadow-sm'
-const bubbleOutCls =
-  'max-w-[85%] self-end rounded-2xl rounded-br-md bg-foreground/10 px-3.5 py-2.5 shadow-sm'
-const bubbleMetaCls =
-  'mb-1 flex items-baseline gap-2 text-[11px] text-(--ui-text-tertiary)'
-const convRowCls =
-  'cursor-pointer rounded-2xl border border-transparent bg-white/[0.03] px-4 py-3 shadow-sm transition hover:bg-white/[0.06]'
-const chipCls =
-  'cursor-pointer rounded-full border border-(--ui-stroke-secondary) px-2.5 py-1 text-[11px] transition hover:bg-(--chrome-action-hover)'
-const chipOnCls =
-  'cursor-pointer rounded-full border border-foreground bg-foreground px-2.5 py-1 text-[11px] font-medium text-background transition'
+}
+
+// ---------------------------------------------------------------------------
+// small shared pieces
+// ---------------------------------------------------------------------------
+
+function Avatar({ name, size = 36, group = false }) {
+  const hue = hueFor(name)
+  return jsx('div', {
+    className: 'grid shrink-0 place-items-center rounded-full font-semibold text-white shadow-sm',
+    style: {
+      width: size, height: size,
+      fontSize: Math.max(10, Math.round(size * 0.36)),
+      background: group
+        ? 'linear-gradient(135deg, hsl(250 62% 56%), hsl(286 58% 54%))'
+        : `linear-gradient(135deg, hsl(${hue} 58% 52%), hsl(${(hue + 42) % 360} 58% 46%))`
+    },
+    children: group
+      ? jsx(Codicon, { name: 'organization', size: Math.round(size * 0.52) })
+      : initials(name)
+  })
+}
+
+function StatusPill({ ok, label, title }) {
+  return jsx('span', {
+    title,
+    className: cn(
+      'inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium',
+      ok
+        ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-300'
+        : 'bg-amber-500/10 text-amber-600 dark:text-amber-300'
+    ),
+    children: [
+      jsx('span', {
+        className: cn('size-1.5 rounded-full', ok ? 'bg-emerald-500' : 'bg-amber-500')
+      }),
+      label
+    ]
+  })
+}
+
+/** Two-step destructive action — no blocking window.confirm; the
+ * button arms itself, then runs on the second click. Disarms after 4s. */
+function DangerButton({ label, confirmLabel, onConfirm, variant = 'secondary', size = 'sm', icon = 'trash', disabled }) {
+  const [armed, setArmed] = useState(false)
+  useEffect(() => {
+    if (!armed) return undefined
+    const t = setTimeout(() => setArmed(false), 4000)
+    return () => clearTimeout(t)
+  }, [armed])
+  return jsx(Button, {
+    variant: armed ? 'destructive' : variant,
+    size,
+    disabled,
+    onClick: async () => {
+      if (!armed) { setArmed(true); return }
+      setArmed(false)
+      await onConfirm()
+    },
+    children: jsxs('span', {
+      className: 'inline-flex items-center gap-1',
+      children: [
+        jsx(Codicon, { name: armed ? 'alert' : icon, size: 12 }),
+        armed ? (confirmLabel || 'Click again to confirm') : label
+      ]
+    })
+  })
+}
+
+function SectionTitle({ icon, children, right }) {
+  return jsxs('div', {
+    className: 'flex items-center justify-between gap-2',
+    children: [
+      jsxs('div', {
+        className: 'flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-(--ui-text-tertiary)',
+        children: [
+          icon ? jsx(Codicon, { name: icon, size: 12 }) : null,
+          children
+        ]
+      }),
+      right || null
+    ]
+  })
+}
+
+const cardCls = 'flex flex-col gap-2.5 rounded-xl border border-(--ui-stroke-secondary) bg-(--ui-bg-tertiary)/60 p-3.5'
+const panelCls = 'flex min-h-0 flex-col rounded-xl border border-(--ui-stroke-secondary) bg-(--ui-bg-tertiary)/40'
+const fieldLabelCls = 'text-[11px] font-medium text-(--ui-text-secondary)'
+const monoCls = 'font-mono text-[11px] leading-relaxed break-all text-(--ui-text-tertiary)'
+const inputCls = 'w-full'
+const bubbleInCls = 'max-w-[86%] self-start rounded-2xl rounded-bl-md border border-(--ui-stroke-secondary) bg-(--ui-bg-tertiary) px-3.5 py-2.5 shadow-sm'
+const bubbleOutCls = 'max-w-[86%] self-end rounded-2xl rounded-br-md border border-primary/20 bg-primary/10 px-3.5 py-2.5 shadow-sm'
+const metaCls = 'mb-1 flex items-center gap-2 text-[11px] text-(--ui-text-tertiary)'
+
+function ContactChips({ contacts, picked, setPicked }) {
+  if (!contacts.length) {
+    return jsx('div', {
+      className: 'text-xs text-(--ui-text-tertiary)',
+      children: 'No accepted contacts yet — add one on the Contacts tab first.'
+    })
+  }
+  return jsx('div', {
+    className: 'flex flex-wrap gap-1.5',
+    children: contacts.filter(c => c.status === 'accepted').map(c =>
+      jsx(Button, {
+        variant: picked.includes(c.display) ? 'default' : 'chip',
+        size: 'sm',
+        onClick: () => setPicked(prev => prev.includes(c.display)
+          ? prev.filter(v => v !== c.display)
+          : [...prev, c.display]),
+        children: c.display
+      }, c.sign_pub)
+    )
+  })
+}
+
+/** Staged attachment chips for the composer. */
+function StagedChips({ list, setList }) {
+  if (!list.length) return null
+  return jsx('div', {
+    className: 'flex flex-wrap gap-1.5',
+    children: list.map((s, i) => jsxs('span', {
+      className: 'inline-flex items-center gap-1 rounded-full border border-(--ui-stroke-secondary) bg-(--ui-bg-tertiary) px-2 py-0.5 text-[11px]',
+      children: [
+        jsx(Codicon, { name: 'file', size: 11 }),
+        jsx('span', { className: 'max-w-[180px] truncate', children: `${s.name} (${fmtSize(s.size)})` }),
+        jsx('button', {
+          type: 'button',
+          className: 'ml-0.5 text-(--ui-text-tertiary) transition hover:text-(--ui-text-primary)',
+          title: 'Remove attachment',
+          onClick: () => setList(prev => prev.filter((_, j) => j !== i)),
+          children: jsx(Codicon, { name: 'close', size: 11 })
+        })
+      ]
+    }, s.path))
+  })
+}
+
+// ---------------------------------------------------------------------------
+// page
+// ---------------------------------------------------------------------------
 
 function RelayPage() {
   const [tab, setTab] = useState('inbox')
   const [state, setState] = useState(null)
   const [error, setError] = useState('')
+  const [refreshing, setRefreshing] = useState(false)
+
+  // chats
+  const [chatQuery, setChatQuery] = useState('')
+  const [unreadOnly, setUnreadOnly] = useState(false)
+  const [threadPeer, setThreadPeer] = useState(null)
+  const [threadData, setThreadData] = useState(null)
+  const [threadLoading, setThreadLoading] = useState(false)
+  const [threadGroup, setThreadGroup] = useState(null)
+  const [groupData, setGroupData] = useState(null)
+  const [threadError, setThreadError] = useState('')
+  const [replyBody, setReplyBody] = useState('')
+  const [replyStaged, setReplyStaged] = useState([])
+  const [groupReplyBody, setGroupReplyBody] = useState('')
+  const [groupReplyStaged, setGroupReplyStaged] = useState([])
+  const [sending, setSending] = useState(false)
+
+  // new conversation composer
   const [sendTo, setSendTo] = useState('')
   const [sendBody, setSendBody] = useState('')
+  const [staged, setStaged] = useState([])
+  const [extraTos, setExtraTos] = useState([])
   const [sendStatus, setSendStatus] = useState('')
+
+  // groups
+  const [showGroupForm, setShowGroupForm] = useState(false)
+  const [groupName, setGroupName] = useState('')
+  const [groupMembers, setGroupMembers] = useState([])
+
+  // contacts
+  const [contactQuery, setContactQuery] = useState('')
   const [inviteText, setInviteText] = useState('')
   const [introText, setIntroText] = useState('')
+  const [addBusy, setAddBusy] = useState(false)
+  const [addResult, setAddResult] = useState(null)
+  const [manageFor, setManageFor] = useState(null)
+  const [renameFor, setRenameFor] = useState(null)
+  const [renameText, setRenameText] = useState('')
+  const [preferStrict, setPreferStrict] = useState(false)
+
+  // settings (dirty-aware: 10s polling never clobbers in-progress edits)
   const [name, setName] = useState('')
   const [addresses, setAddresses] = useState('')
   const [bind, setBind] = useState('')
   const [port, setPort] = useState('')
   const [flush, setFlush] = useState('')
+  const [discoveryOn, setDiscoveryOn] = useState(true)
+  const [discoveryInterval, setDiscoveryInterval] = useState('')
   const [notifyOn, setNotifyOn] = useState(true)
   const [notifyLocal, setNotifyLocal] = useState(true)
   const [notifyTelegram, setNotifyTelegram] = useState(false)
   const [notifyChatId, setNotifyChatId] = useState('')
-  const [threadPeer, setThreadPeer] = useState(null)
-  const [threadData, setThreadData] = useState(null)
-  const [threadGroup, setThreadGroup] = useState(null)
-  const [groupData, setGroupData] = useState(null)
-  const [groupReplyBody, setGroupReplyBody] = useState('')
-  const [groupReplyStaged, setGroupReplyStaged] = useState([])
-  const [extraTos, setExtraTos] = useState([])
-  const [showGroupForm, setShowGroupForm] = useState(false)
-  const [groupName, setGroupName] = useState('')
-  const [groupMembers, setGroupMembers] = useState([])
-  const [replyBody, setReplyBody] = useState('')
-  const [staged, setStaged] = useState([])
-  const [replyStaged, setReplyStaged] = useState([])
+  const [notifyPoll, setNotifyPoll] = useState('')
+  const [maxAttachMb, setMaxAttachMb] = useState('')
+  const [maxMsgAttachMb, setMaxMsgAttachMb] = useState('')
+  const [settingsDirty, setSettingsDirty] = useState(false)
+  const [savingSettings, setSavingSettings] = useState(false)
+  const [exporting, setExporting] = useState(false)
+
+  const dirtyRef = useRef(false)
+  const threadPeerRef = useRef(null)
+  const threadGroupRef = useRef(null)
   const fileInputRef = useRef(null)
   const replyFileInputRef = useRef(null)
+  const groupFileInputRef = useRef(null)
+  const msgScrollRef = useRef(null)
+  const lastScrollKey = useRef('')
+  const [wide, setWide] = useState(() =>
+    typeof window === 'undefined' ? true : window.innerWidth >= 1024)
 
-  // Stage picked/dropped/pasted files with the plugin API (streamed
-  // to disk server-side); the returned paths are what /send takes.
-  // Files go through ctx.rest's upload channel — the host bridge
-  // attaches its auth header to that call, which a raw fetch from
-  // this page cannot do (it would 401 like the old media URLs did).
+  const markDirty = () => {
+    if (!dirtyRef.current) {
+      dirtyRef.current = true
+      setSettingsDirty(true)
+    }
+  }
+
+  useEffect(() => {
+    const onResize = () => setWide(window.innerWidth >= 1024)
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
+
+  useEffect(() => {
+    threadPeerRef.current = threadPeer
+  }, [threadPeer])
+  useEffect(() => {
+    threadGroupRef.current = threadGroup
+  }, [threadGroup])
+
   const stageFiles = async (fileList, addStaged) => {
     for (const file of Array.from(fileList || [])) {
       try {
@@ -276,266 +484,927 @@ function RelayPage() {
     }
   }
 
-  const stagedChips = (list, setList) =>
-    list.length
-      ? jsx('div', {
-          className: 'flex flex-wrap gap-1',
-          children: list.map((s, i) =>
-            jsxs('span', {
-              className: 'inline-flex items-center gap-1 rounded-full border border-(--ui-stroke-secondary) px-2 py-px text-[11px]',
-              children: [
-                `📎 ${s.name} (${fmtSize(s.size)})`,
-                jsx('button', {
-                  type: 'button',
-                  onClick: () => setList(prev => prev.filter((_, j) => j !== i)),
-                  children: '✕'
-                })
-              ]
-            }, s.path)
-          )
-        })
-      : null
-
-  const openThread = async peer => {
-    try {
-      const data = await rest(`/thread/${encodeURIComponent(peer)}`)
-      setThreadData(data)
-      setThreadPeer(peer)
-      setThreadGroup(null)
-      setGroupData(null)
-      await post('/thread/read', { target: peer })
-      await load()
-    } catch (e) {
-      setError(errText(e))
-    }
-  }
-
-  const openGroup = async groupId => {
-    try {
-      const data = await rest(`/group/${encodeURIComponent(groupId)}`)
-      setGroupData(data)
-      setThreadGroup(groupId)
-      setThreadPeer(null)
-      setThreadData(null)
-      await post('/group/read', { group_id: groupId })
-      await load()
-    } catch (e) {
-      setError(errText(e))
-    }
-  }
-
-  const togglePick = (list, setList, value) =>
-    setList(prev => prev.includes(value)
-      ? prev.filter(v => v !== value)
-      : [...prev, value])
-
-  const contactChips = (picked, setPicked) =>
-    jsx('div', {
-      className: 'flex flex-wrap gap-1.5',
-      children: (state.contacts || []).map(c =>
-        jsx('button', {
-          type: 'button',
-          className: picked.includes(c.display) ? chipOnCls : chipCls,
-          onClick: () => togglePick(picked, setPicked, c.display),
-          children: c.display
-        }, c.sign_pub)
-      )
-    })
-
-  const load = useCallback(async () => {
+  const load = useCallback(async (opts) => {
+    if (opts && opts.manual) setRefreshing(true)
     try {
       const data = await rest('/state')
       setState(data)
       setError('')
-      setName(data.settings.name || '')
-      setAddresses((data.settings.addresses || []).join('\n'))
-      setBind(data.settings.bind || '')
-      setPort(String(data.settings.port || ''))
-      setFlush(String(data.settings.flush_interval_secs || ''))
-      setNotifyOn((data.settings.notify || 'on') === 'on')
-      const targets = data.settings.notify_targets || [{ type: 'local' }]
-      setNotifyLocal(targets.some(t => t.type === 'local'))
-      const telegram = targets.find(t => t.type === 'chat' && t.platform === 'telegram')
-      setNotifyTelegram(Boolean(telegram))
-      setNotifyChatId((telegram && telegram.chat_id) || '')
+      if (!dirtyRef.current) {
+        const s = data.settings || {}
+        setName(s.name || '')
+        setAddresses((s.addresses || []).join('\n'))
+        setBind(s.bind || '')
+        setPort(String(s.port || ''))
+        setFlush(String(s.flush_interval_secs || ''))
+        setDiscoveryOn((s.discovery || 'on') === 'on')
+        setDiscoveryInterval(String(s.discovery_interval_secs || ''))
+        setNotifyPoll(String(s.notify_poll_secs || ''))
+        setMaxAttachMb(String(s.max_attachment_mb || ''))
+        setMaxMsgAttachMb(String(s.max_message_attachments_mb || ''))
+        setNotifyOn((s.notify || 'on') === 'on')
+        const targets = s.notify_targets || [{ type: 'local' }]
+        setNotifyLocal(targets.some(t => t.type === 'local'))
+        const telegram = targets.find(t => t.type === 'chat' && t.platform === 'telegram')
+        setNotifyTelegram(Boolean(telegram))
+        setNotifyChatId((telegram && telegram.chat_id) || '')
+      }
     } catch (e) {
       setError(errText(e))
+    } finally {
+      if (opts && opts.manual) setRefreshing(false)
     }
   }, [])
 
+  // 10 s state poll; settings fields only refresh when untouched.
   useEffect(() => {
     load()
     const t = setInterval(load, 10000)
     return () => clearInterval(t)
   }, [load])
 
-  const act = async fn => {
+  const openThread = useCallback(async peer => {
+    setThreadLoading(true)
+    setThreadError('')
     try {
-      await fn()
+      const data = await rest(`/thread/${encodeURIComponent(peer)}`)
+      setThreadData(data)
+      setThreadPeer(peer)
+      setThreadGroup(null)
+      setGroupData(null)
+      setReplyBody('')
+      setReplyStaged([])
+      await post('/thread/read', { target: peer })
       await load()
     } catch (e) {
-      setError(errText(e))
+      setThreadError(errText(e))
+    } finally {
+      setThreadLoading(false)
+    }
+  }, [load])
+
+  const openGroup = useCallback(async groupId => {
+    setThreadLoading(true)
+    setThreadError('')
+    try {
+      const data = await rest(`/group/${encodeURIComponent(groupId)}`)
+      setGroupData(data)
+      setThreadGroup(groupId)
+      setThreadPeer(null)
+      setThreadData(null)
+      setGroupReplyBody('')
+      setGroupReplyStaged([])
+      await post('/group/read', { group_id: groupId })
+      await load()
+    } catch (e) {
+      setThreadError(errText(e))
+    } finally {
+      setThreadLoading(false)
+    }
+  }, [load])
+
+  // Auto-refresh the open thread/group every 4 s so incoming messages
+  // appear without leaving and re-entering the conversation.
+  useEffect(() => {
+    const t = setInterval(async () => {
+      if (document && document.hidden) return
+      try {
+        if (threadPeerRef.current) {
+          const data = await rest(`/thread/${encodeURIComponent(threadPeerRef.current)}`)
+          setThreadData(prev => {
+            if (!prev) return data
+            return data
+          })
+        } else if (threadGroupRef.current) {
+          const data = await rest(`/group/${encodeURIComponent(threadGroupRef.current)}`)
+          setGroupData(data)
+        }
+      } catch (e) {
+        // poll failures stay quiet; the main load surfaces errors
+      }
+    }, 4000)
+    return () => clearInterval(t)
+  }, [])
+
+  // Keep the open thread scrolled to the newest message.
+  useEffect(() => {
+    const msgs = threadData ? threadData.messages : groupData ? groupData.messages : null
+    if (!msgs) return
+    const el = msgScrollRef.current
+    if (!el) return
+    const key = threadPeer || threadGroup || ''
+    const changed = key !== lastScrollKey.current
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 240
+    if (changed || nearBottom) {
+      lastScrollKey.current = key
+      requestAnimationFrame(() => {
+        if (el) el.scrollTop = el.scrollHeight
+      })
+    }
+  }, [threadPeer, threadGroup, threadData && threadData.messages.length,
+      groupData && groupData.messages.length])
+
+  const act = async (fn, opts) => {
+    try {
+      const out = await fn()
+      await load()
+      if (opts && opts.ok) toast('success', typeof opts.ok === 'function' ? opts.ok(out) : opts.ok)
+      return out
+    } catch (e) {
+      const msg = errText(e)
+      setError(msg)
+      toast('error', msg)
+      return null
     }
   }
 
+  const sendReply = async () => {
+    if (sending || !threadPeer) return
+    if (!replyBody.trim() && !replyStaged.length) return
+    setSending(true)
+    try {
+      await post('/send', {
+        contact: threadPeer, message: replyBody,
+        attachments: replyStaged.map(s => s.path)
+      })
+      setReplyBody('')
+      setReplyStaged([])
+      const data = await rest(`/thread/${encodeURIComponent(threadPeer)}`)
+      setThreadData(data)
+      await load()
+    } catch (e) {
+      const msg = errText(e)
+      setError(msg)
+      toast('error', msg)
+    } finally {
+      setSending(false)
+    }
+  }
+
+  const sendGroupReply = async () => {
+    if (sending || !threadGroup) return
+    if (!groupReplyBody.trim() && !groupReplyStaged.length) return
+    setSending(true)
+    try {
+      const r = await post('/send', {
+        group_id: threadGroup, message: groupReplyBody,
+        attachments: groupReplyStaged.map(s => s.path)
+      })
+      const failed = r.failed || []
+      if (failed.length) {
+        const msg = `Group message did not reach: ` +
+          failed.map(f => `${f.to} (${f.error})`).join('; ')
+        setError(msg)
+        toast('warning', msg)
+      } else {
+        setGroupReplyBody('')
+        setGroupReplyStaged([])
+      }
+      const data = await rest(`/group/${encodeURIComponent(threadGroup)}`)
+      setGroupData(data)
+      await load()
+    } catch (e) {
+      const msg = errText(e)
+      setError(msg)
+      toast('error', msg)
+    } finally {
+      setSending(false)
+    }
+  }
+
+  const sendNew = async () => {
+    const targets = [sendTo, ...extraTos].map(s => (s || '').trim()).filter(Boolean)
+    const unique = [...new Set(targets)]
+    if (!unique.length) {
+      setSendStatus('Pick a recipient first')
+      return
+    }
+    if (!sendBody.trim() && !staged.length) {
+      setSendStatus('Write a message or attach a file first')
+      return
+    }
+    setSending(true)
+    try {
+      if (unique.length > 1) {
+        const r = await post('/send', {
+          contacts: unique, message: sendBody,
+          attachments: staged.map(s => s.path)
+        })
+        const failed = (r.failed || []).length
+        const skipped = (r.skipped || []).length
+        setSendStatus(
+          `sent to ${r.sent.length}` +
+          (failed ? ` · ${failed} failed` : '') +
+          (skipped ? ` · ${skipped} duplicate skipped` : ''))
+      } else {
+        const r = await post('/send', {
+          contact: unique[0], message: sendBody,
+          attachments: staged.map(s => s.path)
+        })
+        setSendStatus(r.status || 'queued')
+      }
+      setSendBody('')
+      setStaged([])
+      setExtraTos([])
+      setSendTo('')
+      load()
+    } catch (e) {
+      const msg = errText(e)
+      setSendStatus(msg)
+      toast('error', msg)
+    } finally {
+      setSending(false)
+    }
+  }
+
+  const saveSettings = async () => {
+    setSavingSettings(true)
+    try {
+      const targets = []
+      if (notifyLocal) targets.push({ type: 'local' })
+      if (notifyTelegram) {
+        const t = { type: 'chat', platform: 'telegram' }
+        if (notifyChatId.trim()) t.chat_id = notifyChatId.trim()
+        targets.push(t)
+      }
+      // Preserve notification targets this page doesn't edit (other
+      // platforms configured via CLI/MCP).
+      const existing = (state && state.settings && state.settings.notify_targets) || []
+      for (const t of existing) {
+        if (t.type === 'local') continue
+        if (t.type === 'chat' && t.platform === 'telegram') continue
+        targets.push(t)
+      }
+      await post('/settings', {
+        name,
+        addresses: addresses.split('\n').map(s => s.trim()).filter(Boolean),
+        bind,
+        port: parseInt(port, 10) || undefined,
+        flush_interval_secs: parseInt(flush, 10) || undefined,
+        discovery: discoveryOn ? 'on' : 'off',
+        discovery_interval_secs: parseInt(discoveryInterval, 10) || undefined,
+        notify: notifyOn ? 'on' : 'off',
+        notify_poll_secs: parseInt(notifyPoll, 10) || undefined,
+        notify_targets: targets,
+        max_attachment_mb: parseInt(maxAttachMb, 10) || undefined,
+        max_message_attachments_mb: parseInt(maxMsgAttachMb, 10) || undefined
+      })
+      dirtyRef.current = false
+      setSettingsDirty(false)
+      await load()
+      toast('success', 'Settings saved')
+    } catch (e) {
+      const msg = errText(e)
+      setError(msg)
+      toast('error', msg)
+    } finally {
+      setSavingSettings(false)
+    }
+  }
+
+  const exportChats = async () => {
+    setExporting(true)
+    try {
+      const data = await rest('/export?format=json')
+      const text = typeof data.export === 'string'
+        ? data.export : JSON.stringify(data.export, null, 2)
+      let copied = false
+      if (CTX && CTX.os && CTX.os.writeClipboard) {
+        copied = await CTX.os.writeClipboard(text)
+      }
+      if (!copied) {
+        await navigator.clipboard.writeText(text)
+      }
+      toast('success', 'Chats exported — JSON copied to clipboard')
+    } catch (e) {
+      const msg = errText(e)
+      toast('error', `Export failed: ${msg}`)
+    } finally {
+      setExporting(false)
+    }
+  }
+
+  // derived lists (before any early return so hooks order is stable)
+  const conversations = useMemo(() => {
+    if (!state) return []
+    if (state.conversations) return state.conversations
+    const list = []
+    const byPeer = new Map()
+    for (const m of state.inbox || []) {
+      let conv = byPeer.get(m.peer)
+      if (!conv) {
+        conv = { peer: m.peer, peer_name: m.peer_name, latest: m, unread: 0 }
+        byPeer.set(m.peer, conv)
+        list.push(conv)
+      }
+      if (m.unread) conv.unread += 1
+    }
+    return list
+  }, [state])
+
+  const filteredConversations = useMemo(() => {
+    if (!state) return []
+    const q = chatQuery.trim().toLowerCase()
+    return conversations.filter(conv => {
+      if (unreadOnly && !conv.unread) return false
+      if (!q) return true
+      const hay = [
+        conv.peer_name, conv.peer,
+        conv.latest && conv.latest.preview,
+        conv.latest && conv.latest.peer_fingerprint,
+        conv.latest && conv.latest.peer_relay_id
+      ].filter(Boolean).join(' ').toLowerCase()
+      return hay.includes(q)
+    })
+  }, [state, conversations, chatQuery, unreadOnly])
+
+  const filteredGroups = useMemo(() => {
+    if (!state) return []
+    const q = chatQuery.trim().toLowerCase()
+    if (!q) return state.groups || []
+    return (state.groups || []).filter(g =>
+      (`${g.name} ${g.members.map(m => m.name).join(' ')}`).toLowerCase().includes(q))
+  }, [state, chatQuery])
+
+  const filteredContacts = useMemo(() => {
+    if (!state) return []
+    const q = contactQuery.trim().toLowerCase()
+    if (!q) return state.contacts || []
+    return (state.contacts || []).filter(c =>
+      [c.display, c.name, c.label, c.fingerprint, c.sign_pub]
+        .filter(Boolean).join(' ').toLowerCase().includes(q))
+  }, [state, contactQuery])
+
   if (!state) {
     return jsx('div', {
-      className: 'flex h-full flex-col gap-2 p-4 text-sm',
+      className: 'flex h-full flex-col items-center justify-center gap-2 p-6 text-sm',
       children: error
-        ? jsxs('div', { children: ['hermes-relay backend unavailable: ', error] })
-        : jsx('div', { className: 'text-(--ui-text-tertiary)', children: 'Loading relay…' })
+        ? jsxs('div', {
+            className: 'flex max-w-md flex-col items-center gap-2 text-center',
+            children: [
+              jsx(Codicon, { name: 'error', size: 24, className: 'text-amber-500' }),
+              jsx('div', { className: 'font-medium', children: 'hermes-relay backend unavailable' }),
+              jsx('div', { className: 'text-xs text-(--ui-text-tertiary)', children: error })
+            ]
+          })
+        : jsxs('div', {
+            className: 'flex items-center gap-2 text-(--ui-text-tertiary)',
+            children: [
+              jsx(Codicon, { name: 'loading', size: 14, spinning: true }),
+              'Loading relay…'
+            ]
+          })
     })
   }
 
   const account = state.account
-
-  // The Chats list: one row per person, newest conversation first.
-  // The backend builds it from messages in BOTH directions
-  // (state.conversations) — deriving it from state.inbox alone hid
-  // every conversation whose latest or only messages are outgoing
-  // (a cleared chat re-started, a fresh contact who hasn't replied
-  // yet). Clicking a row opens the thread with every message from
-  // that person. Fall back to the inbox derivation when the backend
-  // predates the field.
-  const conversations = state.conversations
-    ? state.conversations
-    : (() => {
-        const list = []
-        const byPeer = new Map()
-        for (const m of state.inbox) {
-          let conv = byPeer.get(m.peer)
-          if (!conv) {
-            conv = { peer: m.peer, peer_name: m.peer_name, latest: m, unread: 0 }
-            byPeer.set(m.peer, conv)
-            list.push(conv)
-          }
-          if (m.unread) conv.unread += 1
-        }
-        return list
-      })()
+  const daemon = state.daemon || { running: false, health: 'unknown' }
+  const unread = account.unread || 0
+  const acceptedContacts = (state.contacts || []).filter(c => c.status === 'accepted')
 
   const tabs = [
-    ['inbox', `Inbox${account.unread ? ` (${account.unread})` : ''}`],
-    ['contacts', 'Contacts'],
-    ['requests', `Requests${state.requests.length ? ` (${state.requests.length})` : ''}`],
-    ['settings', 'Settings']
+    ['inbox', 'Chats', 'comment-discussion', unread],
+    ['contacts', 'Contacts', 'organization', acceptedContacts.length],
+    ['requests', 'Requests', 'person-add', (state.requests || []).length],
+    ['settings', 'Settings', 'gear', 0]
   ]
 
-  return jsxs('div', {
-    className: 'flex h-full flex-col gap-3 overflow-y-auto p-4 text-sm',
+  // ---- shared bits ---------------------------------------------------------
+
+  const settingsField = (label, value, onChange, opts = {}) => jsxs('label', {
+    className: 'flex flex-col gap-1',
     children: [
-      jsxs('div', {
-        className: 'flex items-baseline gap-2',
+      jsx('span', { className: fieldLabelCls, children: label }),
+      opts.multiline
+        ? jsx(Textarea, {
+            className: inputCls, rows: opts.rows || 3, value,
+            placeholder: opts.placeholder,
+            onChange: e => { markDirty(); onChange(e.target.value) }
+          })
+        : jsx(Input, {
+            className: inputCls, value, type: opts.type || 'text',
+            placeholder: opts.placeholder,
+            onChange: e => { markDirty(); onChange(e.target.value) }
+          }),
+      opts.hint ? jsx('span', { className: 'text-[11px] text-(--ui-text-tertiary)', children: opts.hint }) : null
+    ]
+  })
+
+  const threadItems = (messages, isGroup) => {
+    const out = []
+    let lastDay = null
+    messages.forEach((m, idx) => {
+      const ds = dayStart(m.ts)
+      if (lastDay !== ds) {
+        lastDay = ds
+        out.push(jsx('div', {
+          className: 'my-1 flex items-center gap-2',
+          children: [
+            jsx('div', { className: 'h-px flex-1 bg-(--ui-stroke-secondary)' }),
+            jsx('span', {
+              className: 'text-[10px] font-medium uppercase tracking-wider text-(--ui-text-tertiary)',
+              children: dayLabel(m.ts)
+            }),
+            jsx('div', { className: 'h-px flex-1 bg-(--ui-stroke-secondary)' })
+          ]
+        }, `day-${ds}`))
+      }
+      out.push(jsxs('div', {
+        className: m.direction === 'in' ? bubbleInCls : bubbleOutCls,
         children: [
-          jsx('div', { className: 'text-base font-semibold', children: 'Hermes Relay' }),
-          jsx('div', {
-            className: 'text-(--ui-text-tertiary)',
-            children: account.name
+          jsxs('div', {
+            className: metaCls,
+            children: [
+              jsx('span', {
+                className: 'font-medium text-(--ui-text-secondary)',
+                children: m.direction === 'in' ? m.peer_name : 'You'
+              }),
+              jsx('span', { title: fmtFull(m.ts), children: fmtTime(m.ts) }),
+              jsx('span', {
+                className: 'ml-auto inline-flex items-center gap-1.5 opacity-70 transition hover:opacity-100',
+                children: [
+                  jsx('button', {
+                    type: 'button',
+                    title: 'Copy message text',
+                    className: 'transition hover:text-(--ui-text-primary)',
+                    onClick: async () => {
+                      try {
+                        if (CTX && CTX.os && CTX.os.writeClipboard) await CTX.os.writeClipboard(m.body || '')
+                        else await navigator.clipboard.writeText(m.body || '')
+                        toast('success', 'Message copied')
+                      } catch (e) { /* ignore */ }
+                    },
+                    children: jsx(Codicon, { name: 'copy', size: 11 })
+                  }),
+                  jsx('button', {
+                    type: 'button',
+                    title: 'Delete this message (this device only)',
+                    className: 'transition hover:text-red-400',
+                    onClick: () => act(async () => {
+                      await post('/messages/delete', { ids: [m.id] })
+                      if (isGroup) {
+                        const data = await rest(`/group/${encodeURIComponent(threadGroup)}`)
+                        setGroupData(data)
+                      } else {
+                        const data = await rest(`/thread/${encodeURIComponent(threadPeer)}`)
+                        setThreadData(data)
+                      }
+                    }),
+                    children: jsx(Codicon, { name: 'trash', size: 11 })
+                  })
+                ]
+              })
+            ]
+          }),
+          jsx('div', { className: 'text-sm leading-relaxed break-words', children: renderRich(m.body) }),
+          (m.attachments || []).length
+            ? jsx('div', {
+                className: 'flex flex-col gap-1.5 pt-1.5',
+                children: m.attachments.map(a =>
+                  jsx(AttachmentView, { message: m, att: a }, a.id || a.name))
+              })
+            : null
+        ]
+      }, `${m.id}${isGroup ? '-' + idx : ''}`))
+    })
+    return out
+  }
+
+  // ---- header --------------------------------------------------------------
+
+  const header = jsxs('div', {
+    className: 'flex flex-wrap items-center gap-3 border-b border-(--ui-stroke-secondary) px-4 py-3',
+    children: [
+      jsx('div', {
+        className: 'grid size-9 place-items-center rounded-xl text-white shadow-sm',
+        style: { background: 'linear-gradient(135deg, #2563eb, #7c3aed)' },
+        children: jsx(Codicon, { name: 'mail', size: 18 })
+      }),
+      jsxs('div', {
+        className: 'min-w-0 flex-1',
+        children: [
+          jsxs('div', {
+            className: 'flex items-center gap-2',
+            children: [
+              jsx('span', { className: 'text-base font-semibold', children: 'Hermes Relay' }),
+              account.name
+                ? jsx(Badge, { variant: 'muted', children: account.name })
+                : null
+            ]
+          }),
+          jsxs('div', {
+            className: 'flex items-center gap-1.5 text-[11px] text-(--ui-text-tertiary)',
+            children: [
+              jsx('span', { children: 'E2E encrypted · peer-to-peer' }),
+              jsx('span', { children: '·' }),
+              jsx('span', { className: 'font-mono', title: state.relay_id || '', children: shortId(state.relay_id || account.relay_id) })
+            ]
           })
         ]
       }),
-      error
-        ? jsx('div', { className: 'text-(--ui-text-secondary)', children: error })
-        : null,
-      jsx('div', {
-        className: 'flex gap-1',
-        children: tabs.map(([key, label]) =>
-          jsx('button', {
-            type: 'button',
-            className: cn(btnCls, tab === key && 'bg-(--chrome-action-hover)'),
-            onClick: () => setTab(key),
-            children: label
-          }, key)
-        )
+      jsx(StatusPill, {
+        ok: daemon.health === 'ok',
+        label: daemon.health === 'ok'
+          ? 'Daemon online'
+          : daemon.health === 'unreachable'
+            ? 'Daemon unreachable'
+            : 'Daemon stopped',
+        title: `daemon ${daemon.bind}:${daemon.port} · ${daemon.health}`
       }),
+      unread
+        ? jsxs(Badge, {
+            variant: 'solid',
+            className: 'text-xs',
+            children: [unread, ' unread']
+          })
+        : null,
+      jsx(Button, {
+        variant: 'ghost',
+        size: 'icon-sm',
+        title: 'Refresh',
+        disabled: refreshing,
+        onClick: () => load({ manual: true }),
+        children: jsx(Codicon, { name: 'refresh', size: 14, spinning: refreshing })
+      })
+    ]
+  })
 
-      tab === 'inbox' && threadPeer && threadData &&
-        jsxs('div', {
-          className: 'flex flex-col gap-2',
-          children: [
-            jsxs('div', {
-              className: 'flex items-center gap-2',
-              children: [
-                jsx('button', {
-                  type: 'button', className: btnCls,
-                  onClick: () => { setThreadPeer(null); setThreadData(null) },
-                  children: '← Inbox'
-                }),
-                jsx('span', {
-                  className: 'font-medium',
-                  children: threadData.contact.display || threadData.contact.name
-                }),
-                jsx('button', {
-                  type: 'button', className: cn(btnCls, 'ml-auto'),
-                  onClick: () => {
-                    if (window.confirm('Delete this whole conversation from this device? The other person keeps their copy.')) {
-                      act(async () => {
-                        await post('/messages/delete', { contact: threadPeer })
-                        setThreadPeer(null)
-                        setThreadData(null)
+  // ---- tab bar -------------------------------------------------------------
+
+  const tabBar = jsxs('div', {
+    className: 'flex flex-wrap items-center gap-2 px-4 pt-3',
+    children: [
+      jsx(SegmentedControl, {
+        options: tabs.map(([id, label, , count]) => ({
+          id,
+          label: count ? `${label} ${count}` : label
+        })),
+        value: tab,
+        onChange: id => { setTab(id); setThreadError('') }
+      }),
+      jsx('div', { className: 'ml-auto flex items-center gap-2' }),
+      tab === 'inbox' && unread
+        ? jsx(Button, {
+            variant: 'ghost',
+            size: 'sm',
+            onClick: () => act(() => post('/inbox/read-all'), { ok: 'All messages marked read' }),
+            children: jsxs('span', {
+              className: 'inline-flex items-center gap-1',
+              children: [jsx(Codicon, { name: 'check-all', size: 12 }), 'Mark all read']
+            })
+          })
+        : null
+    ]
+  })
+
+  // ---- inbox master-detail -------------------------------------------------
+
+  const listHidden = !wide && (threadPeer || threadGroup)
+
+  const chatListPane = jsxs('div', {
+    className: cn('flex min-h-0 flex-col gap-2.5', listHidden && 'hidden'),
+    style: { minWidth: 0 },
+    children: [
+      jsxs('div', {
+        className: panelCls,
+        children: [
+          jsxs('div', {
+            className: 'flex flex-col gap-2 border-b border-(--ui-stroke-secondary) p-2.5',
+            children: [
+              jsx(SearchField, {
+                placeholder: 'Search chats and groups',
+                value: chatQuery,
+                onChange: setChatQuery,
+                variant: 'box'
+              }),
+              jsxs('div', {
+                className: 'flex items-center gap-1.5',
+                children: [
+                  jsx(Button, {
+                    variant: unreadOnly ? 'default' : 'chip',
+                    size: 'xs',
+                    onClick: () => setUnreadOnly(v => !v),
+                    children: 'Unread only'
+                  }),
+                  jsx('div', { className: 'flex-1' }),
+                  jsx(Button, {
+                    variant: 'secondary',
+                    size: 'xs',
+                    onClick: () => setShowGroupForm(v => !v),
+                    children: jsxs('span', {
+                      className: 'inline-flex items-center gap-1',
+                      children: [
+                        jsx(Codicon, { name: showGroupForm ? 'close' : 'add', size: 11 }),
+                        showGroupForm ? 'Cancel' : 'New group'
+                      ]
+                    })
+                  })
+                ]
+              })
+            ]
+          }),
+          jsxs('div', {
+            className: 'flex flex-col gap-1 overflow-y-auto p-2',
+            style: { maxHeight: wide ? 'calc(100vh - 330px)' : 'none' },
+            children: [
+              showGroupForm
+                ? jsxs('div', {
+                    className: cn(cardCls, 'mb-1'),
+                    children: [
+                      jsx('div', { className: fieldLabelCls, children: 'Group name' }),
+                      jsx(Input, {
+                        value: groupName,
+                        placeholder: 'e.g. Weekend crew',
+                        onChange: e => setGroupName(e.target.value)
+                      }),
+                      jsx('div', { className: fieldLabelCls, children: 'Members (pick at least two)' }),
+                      jsx(ContactChips, { contacts: state.contacts || [], picked: groupMembers, setPicked: setGroupMembers }),
+                      jsx(Button, {
+                        variant: 'default',
+                        size: 'sm',
+                        disabled: !groupName.trim() || groupMembers.length < 2,
+                        onClick: () => act(async () => {
+                          const created = await post('/groups', { name: groupName, members: groupMembers })
+                          setGroupName('')
+                          setGroupMembers([])
+                          setShowGroupForm(false)
+                          await openGroup(created.id)
+                          toast('success', `Group “${created.name}” created`)
+                        }),
+                        children: 'Create group'
                       })
-                    }
-                  },
-                  children: 'Clear chat'
+                    ]
+                  })
+                : null,
+              filteredGroups.length
+                ? jsxs('div', {
+                    className: 'flex flex-col gap-1',
+                    children: [
+                      jsx('div', {
+                        className: 'px-1.5 pt-1 text-[10px] font-semibold uppercase tracking-wider text-(--ui-text-tertiary)',
+                        children: 'Groups'
+                      }),
+                      ...filteredGroups.map(g =>
+                        jsx(ChatRow, {
+                          key: g.id,
+                          group: true,
+                          name: g.name,
+                          preview: g.members.map(m => m.self ? 'You' : m.name).join(', '),
+                          ts: g.updated_at || g.created_at,
+                          active: threadGroup === g.id,
+                          onClick: () => openGroup(g.id)
+                        })
+                      )
+                    ]
+                  })
+                : null,
+              filteredConversations.length
+                ? jsxs('div', {
+                    className: 'flex flex-col gap-1',
+                    children: [
+                      jsx('div', {
+                        className: 'px-1.5 pt-1 text-[10px] font-semibold uppercase tracking-wider text-(--ui-text-tertiary)',
+                        children: 'Direct messages'
+                      }),
+                      ...filteredConversations.map(conv =>
+                        jsx(ChatRow, {
+                          key: conv.peer,
+                          name: conv.peer_name,
+                          preview: [
+                            conv.latest && conv.latest.direction === 'out' ? 'You: ' : '',
+                            conv.latest && conv.latest.group
+                              ? `👥 ${conv.latest.group.name || 'group'} · ` : '',
+                            (conv.latest && conv.latest.preview) || '(no preview)'
+                          ].join(''),
+                          ts: conv.latest && conv.latest.ts,
+                          unread: conv.unread,
+                          active: threadPeer === conv.peer,
+                          onClick: () => openThread(conv.peer)
+                        })
+                      )
+                    ]
+                  })
+                : null,
+              !filteredConversations.length && !filteredGroups.length
+                ? jsx(EmptyState, {
+                    className: 'min-h-36',
+                    title: unreadOnly ? 'No unread chats' : 'No conversations yet',
+                    description: unreadOnly
+                      ? 'Turn off “Unread only” to see everything.'
+                      : 'Send your first message on the right, or paste a Relay ID on the Contacts tab.'
+                  })
+                : null
+            ]
+          })
+        ]
+      })
+    ]
+  })
+
+  // right pane: thread / group / start-new
+  let chatMainPane = null
+  if (threadPeer && threadData) {
+    const c = threadData.contact || {}
+    const msgs = threadData.messages || []
+    chatMainPane = jsxs('div', {
+      className: panelCls,
+      style: { minWidth: 0, minHeight: wide ? '420px' : '70vh' },
+      children: [
+        jsxs('div', {
+          className: 'flex flex-wrap items-center gap-2 border-b border-(--ui-stroke-secondary) px-3.5 py-2.5',
+          children: [
+            !wide
+              ? jsx(Button, {
+                  variant: 'ghost',
+                  size: 'icon-sm',
+                  title: 'Back to chats',
+                  onClick: () => { setThreadPeer(null); setThreadData(null) },
+                  children: jsx(Codicon, { name: 'chevron-left', size: 14 })
+                })
+              : null,
+            jsx(Avatar, { name: c.display || c.name || threadPeer, size: 34 }),
+            jsxs('div', {
+              className: 'min-w-0 flex-1',
+              children: [
+                jsxs('div', {
+                  className: 'flex items-center gap-2',
+                  children: [
+                    jsx('span', { className: 'truncate text-sm font-semibold', children: c.display || c.name || threadPeer }),
+                    c.status === 'pending_out'
+                      ? jsx(Badge, { variant: 'warn', size: 'xs', children: 'request pending' })
+                      : null
+                  ]
+                }),
+                jsxs('div', {
+                  className: 'flex items-center gap-1.5 text-[11px] text-(--ui-text-tertiary)',
+                  children: [
+                    jsx(Codicon, { name: 'lock', size: 10 }),
+                    jsx('span', { className: 'truncate font-mono', title: c.fingerprint || '', children: (c.fingerprint || '').slice(0, 24) }),
+                    c.fingerprint
+                      ? jsx(CopyButton, {
+                          text: c.fingerprint,
+                          appearance: 'icon',
+                          buttonSize: 'icon-xs',
+                          title: 'Copy fingerprint'
+                        })
+                      : null
+                  ]
                 })
               ]
             }),
-            threadData.messages.length
-              ? jsx('div', {
-                  className: threadPanelCls,
-                  children: threadData.messages.map(m =>
-                    jsxs('div', {
-                      className: m.direction === 'in' ? bubbleInCls : bubbleOutCls,
-                      children: [
-                        jsxs('div', {
-                          className: bubbleMetaCls,
+            jsx(Button, {
+              variant: 'ghost',
+              size: 'icon-sm',
+              title: 'Contact details',
+              onClick: () => setManageFor(manageFor === c.sign_pub ? null : c.sign_pub),
+              children: jsx(Codicon, { name: manageFor === c.sign_pub ? 'chevron-up' : 'info', size: 14 })
+            }),
+            jsx(DangerButton, {
+              label: 'Clear chat',
+              confirmLabel: 'Confirm clear',
+              icon: 'trash',
+              onConfirm: () => act(async () => {
+                await post('/messages/delete', { contact: threadPeer })
+                setThreadPeer(null)
+                setThreadData(null)
+                toast('success', 'Conversation cleared on this device')
+              })
+            })
+          ]
+        }),
+        manageFor === c.sign_pub
+          ? jsxs('div', {
+              className: 'flex flex-col gap-2 border-b border-(--ui-stroke-secondary) bg-(--ui-bg-tertiary)/50 px-3.5 py-2.5',
+              children: [
+                jsxs('div', {
+                  className: 'flex flex-wrap items-center gap-2',
+                  children: [
+                    renameFor === c.sign_pub
+                      ? jsxs('div', {
+                          className: 'flex items-center gap-1.5',
                           children: [
-                            jsx('span', {
-                              className: 'font-medium text-(--ui-text-secondary)',
-                              children: m.direction === 'in' ? m.peer_name : 'You'
+                            jsx(Input, {
+                              value: renameText,
+                              placeholder: 'Display name',
+                              onChange: e => setRenameText(e.target.value),
+                              onKeyDown: e => { if (e.key === 'Enter') { e.preventDefault(); e.target.blur() } },
+                              className: 'w-44'
                             }),
-                            jsx('span', {
-                              children: new Date(m.ts * 1000).toLocaleString()
+                            jsx(Button, {
+                              size: 'xs',
+                              onClick: () => act(async () => {
+                                await post('/rename', { contact: c.sign_pub, label: renameText.trim() })
+                                setRenameFor(null)
+                                const data = await rest(`/thread/${encodeURIComponent(threadPeer)}`)
+                                setThreadData(data)
+                                toast('success', 'Contact renamed')
+                              }),
+                              children: 'Save'
                             }),
-                            jsx('button', {
-                              type: 'button',
-                              className: 'ml-auto text-(--ui-text-tertiary) transition hover:text-red-400',
-                              title: 'Delete this message (this device only)',
-                              onClick: () =>
-                                act(async () => {
-                                  await post('/messages/delete', { ids: [m.id] })
-                                  const data = await rest(`/thread/${encodeURIComponent(threadPeer)}`)
-                                  setThreadData(data)
-                                }),
-                              children: '✕'
+                            jsx(Button, {
+                              variant: 'ghost', size: 'xs',
+                              onClick: () => setRenameFor(null),
+                              children: 'Cancel'
                             })
                           ]
+                        })
+                      : jsx(Button, {
+                          variant: 'secondary', size: 'xs',
+                          onClick: () => { setRenameFor(c.sign_pub); setRenameText(c.label || c.display || '') },
+                          children: jsxs('span', {
+                            className: 'inline-flex items-center gap-1',
+                            children: [jsx(Codicon, { name: 'edit', size: 11 }), 'Rename locally']
+                          })
                         }),
-                        jsx('div', { children: renderRich(m.body) }),
-                        (m.attachments || []).length
-                          ? jsx('div', {
-                              className: 'flex flex-col gap-1.5 pt-1',
-                              children: m.attachments.map(a =>
-                                jsx(AttachmentView, { message: m, att: a }, a.id || a.name))
-                            })
-                          : null
-                      ]
-                    }, m.id)
-                  )
+                    c.relay_id
+                      ? jsx(CopyButton, {
+                          text: c.relay_id, appearance: 'button', buttonSize: 'xs',
+                          label: 'Copy Relay ID', showLabel: true, title: c.relay_id
+                        })
+                      : null
+                  ]
+                }),
+                jsx('div', { className: monoCls, children: `Relay ID: ${c.relay_id || '—'}` }),
+                jsxs('div', {
+                  className: 'flex flex-wrap gap-1.5',
+                  children: (c.addresses || []).length
+                    ? c.addresses.map((addr, i) => jsx(Button, {
+                        variant: i === 0 ? 'secondary' : 'chip',
+                        size: 'xs',
+                        title: i === 0 ? (c.pinned ? 'Pinned (strict)' : 'Preferred') : 'Use this address first',
+                        onClick: () => act(async () => {
+                          await post('/prefer', { contact: c.sign_pub, address: addr, strict: preferStrict })
+                          const data = await rest(`/thread/${encodeURIComponent(threadPeer)}`)
+                          setThreadData(data)
+                          toast('success', `Preferred address: ${addr}`)
+                        }),
+                        children: [
+                          i === 0 ? (c.pinned ? '📌 ' : '★ ') : '',
+                          addr
+                        ].join('')
+                      }, addr))
+                    : jsx('span', { className: 'text-[11px] text-(--ui-text-tertiary)', children: 'No addresses known yet' })
+                }),
+                jsxs('label', {
+                  className: 'flex items-center gap-2 text-[11px] text-(--ui-text-secondary)',
+                  children: [
+                    jsx(Switch, {
+                      size: 'xs',
+                      checked: preferStrict,
+                      onCheckedChange: setPreferStrict
+                    }),
+                    'Pin strictly — delivery uses only the preferred address, no fallback'
+                  ]
                 })
-              : jsx('div', { className: 'text-(--ui-text-tertiary)', children: 'No messages yet.' }),
-            composerBox(jsx('textarea', {
-              className: composerInputCls, rows: 3, placeholder: 'reply (end-to-end encrypted)',
-              value: replyBody, onChange: e => setReplyBody(e.target.value),
+              ]
+            })
+          : null,
+        jsxs('div', {
+          ref: msgScrollRef,
+          className: 'flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-3.5 py-3',
+          style: { maxHeight: wide ? 'calc(100vh - 370px)' : '52vh' },
+          children: [
+            msgs.length
+              ? threadItems(msgs, false)
+              : jsx(EmptyState, {
+                  title: 'No messages yet',
+                  description: 'Start the conversation below — it is end-to-end encrypted.'
+                }),
+            threadError
+              ? jsx('div', { className: 'text-xs text-amber-500', children: threadError })
+              : null
+          ]
+        }),
+        jsxs('div', {
+          className: 'flex flex-col gap-2 border-t border-(--ui-stroke-secondary) p-3',
+          onDragOver: e => e.preventDefault(),
+          onDrop: e => {
+            e.preventDefault()
+            if (e.dataTransfer && e.dataTransfer.files.length) {
+              stageFiles(e.dataTransfer.files, setReplyStaged)
+            }
+          },
+          children: [
+            jsx(Textarea, {
+              rows: 2,
+              value: replyBody,
+              placeholder: 'Reply… (Enter to send, Shift+Enter for a new line)',
+              onChange: e => setReplyBody(e.target.value),
+              onKeyDown: e => {
+                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  e.preventDefault()
+                  sendReply()
+                }
+              },
               onPaste: e => {
                 if (e.clipboardData && e.clipboardData.files.length) {
                   stageFiles(e.clipboardData.files, setReplyStaged)
                 }
               }
-            })),
-            stagedChips(replyStaged, setReplyStaged),
+            }),
+            jsx(StagedChips, { list: replyStaged, setList: setReplyStaged }),
             jsxs('div', {
-              className: 'flex gap-1',
+              className: 'flex items-center gap-2',
               children: [
                 jsx('input', {
                   type: 'file', multiple: true, className: 'hidden',
@@ -545,283 +1414,189 @@ function RelayPage() {
                     e.target.value = ''
                   }
                 }),
-                jsx('button', {
-                  type: 'button', className: btnCls,
+                jsx(Button, {
+                  variant: 'ghost', size: 'sm',
                   onClick: () => replyFileInputRef.current && replyFileInputRef.current.click(),
-                  children: '📎 Attach'
+                  children: jsxs('span', {
+                    className: 'inline-flex items-center gap-1',
+                    children: [jsx(Codicon, { name: 'paperclip', size: 13 }), 'Attach']
+                  })
                 }),
-                jsx('button', {
-                  type: 'button', className: btnCls,
-                  onClick: () =>
-                    act(async () => {
-                      await post('/send', {
-                        contact: threadPeer, message: replyBody,
-                        attachments: replyStaged.map(s => s.path)
-                      })
-                      setReplyBody('')
-                      setReplyStaged([])
-                      const data = await rest(`/thread/${encodeURIComponent(threadPeer)}`)
-                      setThreadData(data)
-                    }),
-                  children: 'Reply'
+                jsx('div', { className: 'flex-1' }),
+                jsx(Button, {
+                  variant: 'default',
+                  size: 'sm',
+                  disabled: sending || (!replyBody.trim() && !replyStaged.length),
+                  onClick: sendReply,
+                  children: jsxs('span', {
+                    className: 'inline-flex items-center gap-1',
+                    children: [jsx(Codicon, { name: sending ? 'loading' : 'send', size: 12, spinning: sending }), sending ? 'Sending…' : 'Send']
+                  })
                 })
               ]
             })
           ]
-        }),
-
-      tab === 'inbox' && threadGroup && groupData &&
+        })
+      ]
+    })
+  } else if (threadGroup && groupData) {
+    const g = groupData.group
+    const msgs = groupData.messages || []
+    chatMainPane = jsxs('div', {
+      className: panelCls,
+      style: { minWidth: 0, minHeight: wide ? '420px' : '70vh' },
+      children: [
         jsxs('div', {
-          className: 'flex flex-col gap-2',
+          className: 'flex flex-wrap items-center gap-2 border-b border-(--ui-stroke-secondary) px-3.5 py-2.5',
           children: [
-            jsxs('div', {
-              className: 'flex items-center gap-2',
-              children: [
-                jsx('button', {
-                  type: 'button', className: btnCls,
+            !wide
+              ? jsx(Button, {
+                  variant: 'ghost', size: 'icon-sm', title: 'Back to chats',
                   onClick: () => { setThreadGroup(null); setGroupData(null) },
-                  children: '← Inbox'
-                }),
-                jsx('span', {
-                  className: 'font-medium',
-                  children: `👥 ${groupData.group.name}`
-                }),
-                jsx('span', {
-                  className: 'truncate text-(--ui-text-tertiary)',
-                  children: groupData.group.members.map(m => m.name).join(', ')
-                }),
-                jsxs('div', {
-                  className: 'ml-auto flex shrink-0 gap-1',
-                  children: [
-                    jsx('button', {
-                      type: 'button', className: btnCls,
-                      onClick: () => {
-                        if (window.confirm('Delete this group\'s whole history from this device? Members keep their copies.')) {
-                          act(async () => {
-                            await post('/messages/delete', { group_id: threadGroup })
-                            const data = await rest(`/group/${encodeURIComponent(threadGroup)}`)
-                            setGroupData(data)
-                          })
-                        }
-                      },
-                      children: 'Clear history'
-                    }),
-                    jsx('button', {
-                      type: 'button', className: dangerBtnCls,
-                      onClick: () => {
-                        if (window.confirm('Leave this group? A farewell message is sent, the group leaves your list, and future copies arrive as plain 1:1 messages.')) {
-                          act(async () => {
-                            await post('/group/leave', { group_id: threadGroup })
-                            setThreadGroup(null)
-                            setGroupData(null)
-                          })
-                        }
-                      },
-                      children: 'Leave group'
-                    })
-                  ]
+                  children: jsx(Codicon, { name: 'chevron-left', size: 14 })
+                })
+              : null,
+            jsx(Avatar, { name: g.name, size: 34, group: true }),
+            jsxs('div', {
+              className: 'min-w-0 flex-1',
+              children: [
+                jsx('div', { className: 'truncate text-sm font-semibold', children: g.name }),
+                jsx('div', {
+                  className: 'truncate text-[11px] text-(--ui-text-tertiary)',
+                  children: g.members.map(m => m.self ? 'You' : m.name).join(', ')
                 })
               ]
             }),
-            groupData.messages.length
-              ? jsx('div', {
-                  className: threadPanelCls,
-                  children: groupData.messages.map(m =>
-                    jsxs('div', {
-                      className: m.direction === 'in' ? bubbleInCls : bubbleOutCls,
-                      children: [
-                        jsxs('div', {
-                          className: bubbleMetaCls,
-                          children: [
-                            jsx('span', {
-                              className: 'font-medium text-(--ui-text-secondary)',
-                              children: m.direction === 'in' ? m.peer_name : 'You'
-                            }),
-                            jsx('span', {
-                              children: new Date(m.ts * 1000).toLocaleString()
-                            }),
-                            jsx('button', {
-                              type: 'button',
-                              className: 'ml-auto text-(--ui-text-tertiary) transition hover:text-red-400',
-                              title: 'Delete this message (this device only)',
-                              onClick: () =>
-                                act(async () => {
-                                  await post('/messages/delete', { ids: [m.id] })
-                                  const data = await rest(`/group/${encodeURIComponent(threadGroup)}`)
-                                  setGroupData(data)
-                                }),
-                              children: '✕'
-                            })
-                          ]
-                        }),
-                        jsx('div', { children: renderRich(m.body) }),
-                        (m.attachments || []).length
-                          ? jsx('div', {
-                              className: 'flex flex-col gap-1.5 pt-1',
-                              children: m.attachments.map(a =>
-                                jsx(AttachmentView, { message: m, att: a }, a.id || a.name))
-                            })
-                          : null
-                      ]
-                    }, m.id + m.peer)
-                  )
-                })
-              : jsx('div', { className: 'text-(--ui-text-tertiary)', children: 'No messages yet.' }),
-            composerBox(jsx('textarea', {
-              className: composerInputCls, rows: 3, placeholder: 'message the group (end-to-end encrypted)',
-              value: groupReplyBody, onChange: e => setGroupReplyBody(e.target.value),
+            jsx(DangerButton, {
+              label: 'Clear history',
+              confirmLabel: 'Confirm clear',
+              icon: 'trash',
+              onConfirm: () => act(async () => {
+                await post('/messages/delete', { group_id: threadGroup })
+                const data = await rest(`/group/${encodeURIComponent(threadGroup)}`)
+                setGroupData(data)
+                toast('success', 'Group history cleared on this device')
+              })
+            }),
+            jsx(DangerButton, {
+              label: 'Leave group',
+              confirmLabel: 'Confirm leave',
+              icon: 'sign-out',
+              onConfirm: () => act(async () => {
+                await post('/group/leave', { group_id: threadGroup })
+                setThreadGroup(null)
+                setGroupData(null)
+                toast('success', 'You left the group')
+              })
+            })
+          ]
+        }),
+        jsx('div', {
+          ref: msgScrollRef,
+          className: 'flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-3.5 py-3',
+          style: { maxHeight: wide ? 'calc(100vh - 330px)' : '52vh' },
+          children: msgs.length
+            ? threadItems(msgs, true)
+            : jsx(EmptyState, {
+                title: 'No messages yet',
+                description: 'Say hello — every member gets their own encrypted copy.'
+              })
+        }),
+        jsxs('div', {
+          className: 'flex flex-col gap-2 border-t border-(--ui-stroke-secondary) p-3',
+          onDragOver: e => e.preventDefault(),
+          onDrop: e => {
+            e.preventDefault()
+            if (e.dataTransfer && e.dataTransfer.files.length) {
+              stageFiles(e.dataTransfer.files, setGroupReplyStaged)
+            }
+          },
+          children: [
+            jsx(Textarea, {
+              rows: 2,
+              value: groupReplyBody,
+              placeholder: 'Message the group… (Enter to send, Shift+Enter for a new line)',
+              onChange: e => setGroupReplyBody(e.target.value),
+              onKeyDown: e => {
+                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  e.preventDefault()
+                  sendGroupReply()
+                }
+              },
               onPaste: e => {
                 if (e.clipboardData && e.clipboardData.files.length) {
                   stageFiles(e.clipboardData.files, setGroupReplyStaged)
                 }
               }
-            })),
-            stagedChips(groupReplyStaged, setGroupReplyStaged),
+            }),
+            jsx(StagedChips, { list: groupReplyStaged, setList: setGroupReplyStaged }),
             jsxs('div', {
-              className: 'flex gap-1',
+              className: 'flex items-center gap-2',
               children: [
-                jsx('button', {
-                  type: 'button', className: btnCls,
-                  onClick: () =>
-                    act(async () => {
-                      const r = await post('/send', {
-                        group_id: threadGroup, message: groupReplyBody,
-                        attachments: groupReplyStaged.map(s => s.path)
-                      })
-                      const failed = r.failed || []
-                      if (failed.length) {
-                        // Keep the draft — it reached the others,
-                        // and the user decides how to handle the
-                        // members it did NOT reach.
-                        setError(
-                          `Group message did not reach: ` +
-                          failed.map(f => `${f.to} (${f.error})`).join('; '))
-                      } else {
-                        setGroupReplyBody('')
-                        setGroupReplyStaged([])
-                      }
-                      const data = await rest(`/group/${encodeURIComponent(threadGroup)}`)
-                      setGroupData(data)
-                    }),
-                  children: 'Send to group'
+                jsx('input', {
+                  type: 'file', multiple: true, className: 'hidden',
+                  ref: groupFileInputRef,
+                  onChange: e => {
+                    stageFiles(e.target.files, setGroupReplyStaged)
+                    e.target.value = ''
+                  }
+                }),
+                jsx(Button, {
+                  variant: 'ghost', size: 'sm',
+                  onClick: () => groupFileInputRef.current && groupFileInputRef.current.click(),
+                  children: jsxs('span', {
+                    className: 'inline-flex items-center gap-1',
+                    children: [jsx(Codicon, { name: 'paperclip', size: 13 }), 'Attach']
+                  })
+                }),
+                jsx('div', { className: 'flex-1' }),
+                jsx(Button, {
+                  variant: 'default', size: 'sm',
+                  disabled: sending || (!groupReplyBody.trim() && !groupReplyStaged.length),
+                  onClick: sendGroupReply,
+                  children: jsxs('span', {
+                    className: 'inline-flex items-center gap-1',
+                    children: [jsx(Codicon, { name: sending ? 'loading' : 'send', size: 12, spinning: sending }), sending ? 'Sending…' : 'Send to group']
+                  })
                 })
               ]
             })
           ]
-        }),
-
-      tab === 'inbox' && !threadPeer && !threadGroup &&
+        })
+      ]
+    })
+  } else {
+    // no thread selected — welcome + new conversation composer
+    chatMainPane = jsxs('div', {
+      className: panelCls,
+      style: { minWidth: 0 },
+      children: [
         jsxs('div', {
-          className: 'flex flex-col gap-2',
+          className: 'flex flex-col gap-1 border-b border-(--ui-stroke-secondary) px-4 py-4',
           children: [
-            (state.groups || []).length || true
+            jsxs('div', {
+              className: 'flex items-center gap-2 text-sm font-semibold',
+              children: [
+                jsx(Codicon, { name: 'send', size: 15 }),
+                'Start a conversation'
+              ]
+            }),
+            jsx('div', {
+              className: 'text-xs text-(--ui-text-tertiary)',
+              children: 'Messages are encrypted end-to-end and delivered peer-to-peer — no central server holds them.'
+            })
+          ]
+        }),
+        jsxs('div', {
+          className: 'flex flex-1 flex-col gap-3 overflow-y-auto p-4',
+          children: [
+            threadLoading
               ? jsxs('div', {
-                  className: 'flex flex-col gap-1.5',
-                  children: [
-                    jsxs('div', {
-                      className: 'flex items-center justify-between',
-                      children: [
-                        jsx('span', { className: sectionTitleCls, children: 'Groups' }),
-                        jsx('button', {
-                          type: 'button', className: btnCls,
-                          onClick: () => setShowGroupForm(v => !v),
-                          children: showGroupForm ? 'Cancel' : '＋ New group'
-                        })
-                      ]
-                    }),
-                    ...(state.groups || []).map(g =>
-                      jsxs('div', {
-                        className: convRowCls,
-                        onClick: () => openGroup(g.id),
-                        children: [
-                          jsx('div', {
-                            className: 'font-medium',
-                            children: `👥 ${g.name}`
-                          }),
-                          jsx('div', {
-                            className: 'truncate text-(--ui-text-secondary)',
-                            children: g.members.map(m => m.name).join(', ')
-                          })
-                        ]
-                      }, g.id)
-                    ),
-                    showGroupForm
-                      ? jsxs('div', {
-                          className: cardCls,
-                          children: [
-                            jsx('input', {
-                              className: inputCls, placeholder: 'group name',
-                              value: groupName, onChange: e => setGroupName(e.target.value),
-                              autoComplete: 'off'
-                            }),
-                            jsx('div', {
-                              className: fieldLabelCls,
-                              children: 'Members (pick at least two)'
-                            }),
-                            contactChips(groupMembers, setGroupMembers),
-                            jsx('button', {
-                              type: 'button', className: primaryBtnCls,
-                              onClick: () =>
-                                act(async () => {
-                                  const created = await post('/groups', {
-                                    name: groupName, members: groupMembers
-                                  })
-                                  setGroupName('')
-                                  setGroupMembers([])
-                                  setShowGroupForm(false)
-                                  await openGroup(created.id)
-                                }),
-                              children: 'Create group'
-                            })
-                          ]
-                        })
-                      : null
-                  ]
+                  className: 'flex items-center gap-2 text-xs text-(--ui-text-tertiary)',
+                  children: [jsx(Codicon, { name: 'loading', size: 13, spinning: true }), 'Opening conversation…']
                 })
               : null,
-            conversations.length
-              ? conversations.map(conv =>
-                  jsxs('div', {
-                    className: convRowCls,
-                    onClick: () => openThread(conv.peer),
-                    children: [
-                      jsxs('div', {
-                        className: 'flex items-center justify-between',
-                        children: [
-                          jsxs('span', {
-                            className: conv.unread ? 'font-bold' : 'font-medium',
-                            children: [
-                              conv.unread ? '● ' : '',
-                              conv.peer_name,
-                              conv.unread
-                                ? jsx('span', {
-                                    className: 'ml-2 rounded-full bg-foreground px-1.5 py-px text-[11px] font-semibold text-background',
-                                    children: conv.unread
-                                  })
-                                : null
-                            ]
-                          }),
-                          jsx('span', {
-                            className: 'text-(--ui-text-tertiary)',
-                            children: new Date(conv.latest.ts * 1000).toLocaleString()
-                          })
-                        ]
-                      }),
-                      jsx('div', {
-                        className: 'truncate text-(--ui-text-secondary)',
-                        children: [
-                          conv.latest.group
-                            ? `👥 ${conv.latest.group.name || 'group'} · `
-                            : '',
-                          conv.latest.direction === 'out' ? 'You: ' : '',
-                          conv.latest.preview || '(undecryptable message)'
-                        ].join('')
-                      })
-                    ]
-                  }, conv.peer)
-                )
-              : jsx('div', { className: 'text-(--ui-text-tertiary)', children: 'No conversations yet. Send a message below, or when a contact’s agent sends you something, it lands here. Click a conversation to open the full thread.' }),
-            jsxs('div', {
+            jsx('div', {
               className: cardCls,
               onDragOver: e => e.preventDefault(),
               onDrop: e => {
@@ -831,40 +1606,53 @@ function RelayPage() {
                 }
               },
               children: [
-                jsx('div', { className: sectionTitleCls, children: 'Send a message' }),
-                jsx('label', { className: fieldLabelCls, children: 'To' }),
-                jsx('div', {
-                  className: toBarCls,
-                  children: jsx('input', {
-                    className: toInputCls, placeholder: 'pick a contact, or type a name / fingerprint',
-                    value: sendTo, onChange: e => setSendTo(e.target.value),
-                    list: 'relay-contact-list', autoComplete: 'off'
-                  })
+                jsxs('label', {
+                  className: 'flex flex-col gap-1',
+                  children: [
+                    jsx('span', { className: fieldLabelCls, children: 'To' }),
+                    jsx(Input, {
+                      value: sendTo,
+                      placeholder: 'contact name, label, or fingerprint',
+                      list: 'relay-contact-list',
+                      onChange: e => setSendTo(e.target.value)
+                    }),
+                    jsx('datalist', {
+                      id: 'relay-contact-list',
+                      children: acceptedContacts.map(c =>
+                        jsx('option', { value: c.display }, c.sign_pub))
+                    })
+                  ]
                 }),
-                jsx('datalist', {
-                  id: 'relay-contact-list',
-                  children: state.contacts.map(c =>
-                    jsx('option', { value: c.display }, c.sign_pub)
-                  )
+                jsxs('div', {
+                  className: 'flex flex-col gap-1',
+                  children: [
+                    jsx('span', {
+                      className: fieldLabelCls,
+                      children: 'Also send to (optional — each gets their own 1:1 copy)'
+                    }),
+                    jsx(ContactChips, { contacts: acceptedContacts, picked: extraTos, setPicked: setExtraTos })
+                  ]
                 }),
-                jsx('label', {
-                  className: fieldLabelCls,
-                  children: 'Also send to (optional — each gets their own copy; for a shared thread, make a group instead)'
-                }),
-                contactChips(extraTos, setExtraTos),
-                jsx('label', { className: fieldLabelCls, children: 'Message' }),
-                composerBox(jsx('textarea', {
-                  className: composerInputCls, rows: 3, placeholder: 'message (end-to-end encrypted) — paste or drop files to attach them',
-                  value: sendBody, onChange: e => setSendBody(e.target.value),
+                jsx(Textarea, {
+                  rows: 3,
+                  value: sendBody,
+                  placeholder: 'Write a message… paste or drop files to attach them',
+                  onChange: e => setSendBody(e.target.value),
+                  onKeyDown: e => {
+                    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) {
+                      e.preventDefault()
+                      sendNew()
+                    }
+                  },
                   onPaste: e => {
                     if (e.clipboardData && e.clipboardData.files.length) {
                       stageFiles(e.clipboardData.files, setStaged)
                     }
                   }
-                })),
-                stagedChips(staged, setStaged),
+                }),
+                jsx(StagedChips, { list: staged, setList: setStaged }),
                 jsxs('div', {
-                  className: 'flex items-center justify-between gap-2',
+                  className: 'flex flex-wrap items-center gap-2',
                   children: [
                     jsx('input', {
                       type: 'file', multiple: true, className: 'hidden',
@@ -874,368 +1662,915 @@ function RelayPage() {
                         e.target.value = ''
                       }
                     }),
-                    jsx('button', {
-                      type: 'button', className: btnCls,
+                    jsx(Button, {
+                      variant: 'ghost', size: 'sm',
                       onClick: () => fileInputRef.current && fileInputRef.current.click(),
-                      children: '📎 Attach'
-                    }),
-                    jsxs('div', {
-                      className: 'flex items-center gap-2',
-                      children: [
-                        jsx('span', { className: 'text-(--ui-text-tertiary)', children: sendStatus }),
-                        jsx('button', {
-                          type: 'button', className: primaryBtnCls,
-                          onClick: () =>
-                            act(async () => {
-                              const targets = [sendTo, ...extraTos]
-                                .map(s => (s || '').trim()).filter(Boolean)
-                              const unique = [...new Set(targets)]
-                              if (unique.length > 1) {
-                                const r = await post('/send', {
-                                  contacts: unique, message: sendBody,
-                                  attachments: staged.map(s => s.path)
-                                })
-                                const failed = (r.failed || []).length
-                                const skipped = (r.skipped || []).length
-                                setSendStatus(
-                                  `sent to ${r.sent.length}` +
-                                  (failed ? ` · ${failed} failed` : '') +
-                                  (skipped ? ` · ${skipped} duplicate skipped` : ''))
-                              } else {
-                                const r = await post('/send', {
-                                  contact: sendTo, message: sendBody,
-                                  attachments: staged.map(s => s.path)
-                                })
-                                setSendStatus(r.status)
-                              }
-                              setSendBody('')
-                              setStaged([])
-                              setExtraTos([])
-                            }),
-                          children: 'Send'
-                        })
-                      ]
-                    })
-                  ]
-                })
-              ]
-            })
-          ]
-        }),
-
-      tab === 'contacts' &&
-        jsxs('div', {
-          className: 'flex flex-col gap-3',
-          children: [
-            state.contacts.length
-              ? state.contacts.map(c =>
-                  jsxs('div', {
-                    className: rowCardCls,
-                    children: [
-                      jsxs('div', {
-                        className: 'flex items-baseline justify-between',
-                        children: [
-                          jsx('span', { className: 'font-medium', children: c.display }),
-                          jsx('span', {
-                            className: 'rounded-full bg-white/[0.06] px-2 py-0.5 text-[11px] text-(--ui-text-secondary)',
-                            children: c.status
-                          })
-                        ]
-                      }),
-                      jsx('div', { className: idLineCls, children: c.fingerprint }),
-                      jsx('div', {
-                        className: 'text-xs text-(--ui-text-tertiary)',
-                        children: `addresses: ${c.addresses.join(', ')}${c.pinned ? ' (pinned strict)' : ''}`
-                      }),
-                      jsxs('div', {
-                        className: 'mt-1 flex gap-1.5',
-                        children: [
-                          jsx('button', {
-                            type: 'button', className: primaryBtnCls,
-                            onClick: () => { setSendTo(c.display); setTab('inbox') },
-                            children: 'Message'
-                          }),
-                          jsx('button', {
-                            type: 'button', className: btnCls,
-                            onClick: () => act(() => post('/block', { target: c.sign_pub })),
-                            children: 'Block'
-                          }),
-                          jsx('button', {
-                            type: 'button', className: btnCls,
-                            onClick: () => act(() => post('/remove', { contact: c.sign_pub })),
-                            children: 'Remove'
-                          })
-                        ]
+                      children: jsxs('span', {
+                        className: 'inline-flex items-center gap-1',
+                        children: [jsx(Codicon, { name: 'paperclip', size: 13 }), 'Attach']
                       })
-                    ]
-                  }, c.sign_pub)
-                )
-              : jsx('div', { className: 'text-(--ui-text-tertiary)', children: 'No contacts yet. Paste someone’s Relay ID below.' }),
-            jsxs('div', {
-              className: cardCls,
-              children: [
-                jsx('div', { className: sectionTitleCls, children: 'Add a contact' }),
-                jsx('textarea', {
-                  className: fieldCls, rows: 3, placeholder: 'their Relay ID (hr_…), invite token (hr1_…), or host:port',
-                  value: inviteText, onChange: e => setInviteText(e.target.value)
-                }),
-                jsx('input', {
-                  className: fieldCls, placeholder: 'intro message (optional)',
-                  value: introText, onChange: e => setIntroText(e.target.value)
-                }),
-                jsx('button', {
-                  type: 'button', className: primaryBtnCls + ' self-start',
-                  onClick: () =>
-                    act(async () => {
-                      await post('/add', { invite: inviteText, intro: introText || null })
-                      setInviteText('')
-                      setIntroText('')
                     }),
-                  children: 'Send contact request'
-                })
-              ]
-            }),
-            jsx('div', { className: sectionTitleCls, children: 'Blocked' }),
-            state.blocked.length
-              ? state.blocked.map(b =>
-                  jsxs('div', {
-                    className: 'flex items-center justify-between rounded-2xl bg-white/[0.03] px-4 py-2.5 shadow-sm',
-                    children: [
-                      jsx('span', { children: b.display }),
-                      jsx('button', {
-                        type: 'button', className: btnCls,
-                        onClick: () => act(() => post('/unblock', { target: b.sign_pub })),
-                        children: 'Unblock'
+                    jsx('div', { className: 'flex-1' }),
+                    sendStatus
+                      ? jsx('span', {
+                          className: 'max-w-[220px] truncate text-[11px] text-(--ui-text-tertiary)',
+                          title: sendStatus,
+                          children: sendStatus
+                        })
+                      : null,
+                    jsx(Button, {
+                      variant: 'default', size: 'sm',
+                      disabled: sending || (!sendBody.trim() && !staged.length) || !sendTo.trim(),
+                      onClick: sendNew,
+                      children: jsxs('span', {
+                        className: 'inline-flex items-center gap-1',
+                        children: [jsx(Codicon, { name: sending ? 'loading' : 'send', size: 12, spinning: sending }), sending ? 'Sending…' : 'Send']
                       })
-                    ]
-                  }, b.sign_pub)
-                )
-              : jsx('div', { className: 'text-(--ui-text-tertiary)', children: 'nobody blocked' })
-          ]
-        }),
-
-      tab === 'requests' &&
-        jsxs('div', {
-          className: 'flex flex-col gap-3',
-          children: state.requests.length
-            ? state.requests.map(r =>
-                jsxs('div', {
-                  className: rowCardCls,
-                  children: [
-                    jsxs('div', {
-                      className: 'flex items-baseline justify-between',
-                      children: [
-                        jsx('span', { className: 'font-medium', children: r.display }),
-                        jsx('span', {
-                          className: 'rounded-full bg-amber-400/15 px-2 py-0.5 text-[11px] font-medium text-amber-300',
-                          children: 'wants to connect'
-                        })
-                      ]
-                    }),
-                    jsx('div', { className: idLineCls, children: r.fingerprint }),
-                    r.intro ? jsx('div', { className: 'text-sm text-(--ui-text-secondary)', children: `“${r.intro}”` }) : null,
-                    r.relay_id ? jsx('div', { className: 'break-all ' + idLineCls, children: r.relay_id }) : null,
-                    jsxs('div', {
-                      className: 'mt-1 flex gap-1.5',
-                      children: [
-                        jsx('button', {
-                          type: 'button', className: primaryBtnCls,
-                          onClick: () => act(() => post('/accept', { id: r.id })),
-                          children: 'Accept'
-                        }),
-                        jsx('button', {
-                          type: 'button', className: btnCls,
-                          onClick: () => act(() => post('/decline', { id: r.id })),
-                          children: 'Decline'
-                        }),
-                        jsx('button', {
-                          type: 'button', className: btnCls,
-                          onClick: () => act(() => post('/block', { target: r.sign_pub })),
-                          children: 'Block'
-                        })
-                      ]
                     })
                   ]
-                }, r.id)
-              )
-            : [jsx('div', { className: 'text-(--ui-text-tertiary)', children: 'No pending requests. Share your Relay ID (Settings tab) so people can request you.' }, 'empty')]
-        }),
-
-      tab === 'settings' &&
-        jsxs('div', {
-          className: 'flex flex-col gap-3',
-          children: [
-            jsxs('div', {
-              className: cardCls,
-              children: [
-                jsx('div', { className: sectionTitleCls, children: 'Profile & daemon' }),
-                jsx('label', { className: fieldLabelCls, children: 'Display name' }),
-                jsx('input', { className: fieldCls, value: name, onChange: e => setName(e.target.value) }),
-                jsx('label', { className: fieldLabelCls, children: 'Advertised addresses — one per line, in try-order. Only these go into your invite.' }),
-                jsx('textarea', {
-                  className: fieldCls, rows: 3, value: addresses,
-                  onChange: e => setAddresses(e.target.value)
-                }),
-                jsx('label', { className: fieldLabelCls, children: 'Daemon bind' }),
-                jsx('input', { className: fieldCls, value: bind, onChange: e => setBind(e.target.value) }),
-                jsx('label', { className: fieldLabelCls, children: 'Daemon port' }),
-                jsx('input', { className: fieldCls, value: port, onChange: e => setPort(e.target.value) }),
-                jsx('label', { className: fieldLabelCls, children: 'Store-and-forward retry interval (seconds)' }),
-                jsx('input', { className: fieldCls, value: flush, onChange: e => setFlush(e.target.value) })
-              ]
-            }),
-            jsxs('div', {
-              className: cardCls,
-              children: [
-                jsx('div', { className: sectionTitleCls, children: 'Notify me via' }),
-                jsxs('label', {
-                  className: checkRowCls,
-                  children: [
-                    jsx('input', {
-                      type: 'checkbox', checked: notifyOn,
-                      onChange: e => setNotifyOn(e.target.checked)
-                    }),
-                    'Arrival notifications — Hermes tells me when a relay message lands'
-                  ]
-                }),
-                jsxs('label', {
-                  className: checkRowCls,
-                  children: [
-                    jsx('input', {
-                      type: 'checkbox', checked: notifyLocal,
-                      onChange: e => setNotifyLocal(e.target.checked)
-                    }),
-                    'Hermes app session (desktop / mobile)'
-                  ]
-                }),
-                jsxs('label', {
-                  className: checkRowCls,
-                  children: [
-                    jsx('input', {
-                      type: 'checkbox', checked: notifyTelegram,
-                      onChange: e => setNotifyTelegram(e.target.checked)
-                    }),
-                    'Telegram (my DM with my agent)'
-                  ]
-                }),
-                notifyTelegram
-                  ? jsx('input', {
-                      className: fieldCls, value: notifyChatId,
-                      onChange: e => setNotifyChatId(e.target.value),
-                      placeholder: 'Telegram chat id (optional — blank uses your Hermes home channel)'
-                    })
-                  : null,
-                jsx('div', {
-                  className: 'text-xs text-(--ui-text-tertiary)',
-                  children: 'Every ticked target gets the ping. Needs allow_gateway_injection: true for hermes-relay in your Hermes profile config.'
-                })
-              ]
-            }),
-            jsx('button', {
-              type: 'button', className: primaryBtnCls + ' self-start',
-              onClick: () =>
-                act(() => {
-                  const targets = []
-                  if (notifyLocal) targets.push({ type: 'local' })
-                  if (notifyTelegram) {
-                    const t = { type: 'chat', platform: 'telegram' }
-                    if (notifyChatId.trim()) t.chat_id = notifyChatId.trim()
-                    targets.push(t)
-                  }
-                  return post('/settings', {
-                    name,
-                    addresses: addresses.split('\n').map(s => s.trim()).filter(Boolean),
-                    bind,
-                    port: parseInt(port, 10) || undefined,
-                    flush_interval_secs: parseInt(flush, 10) || undefined,
-                    notify: notifyOn ? 'on' : 'off',
-                    notify_targets: targets
-                  })
-                }),
-              children: 'Save settings'
-            }),
-            jsx('div', { className: 'text-xs text-(--ui-text-tertiary)', children: 'Bind/port changes need a daemon restart (hermes-relay daemon stop && hermes-relay daemon start).' }),
-            jsxs('div', {
-              className: cardCls,
-              children: [
-                jsx('div', { className: sectionTitleCls, children: 'My Relay ID — share this to be added' }),
-                jsx('pre', {
-                  className: preCls,
-                  children: state.relay_id || (state.account && state.account.relay_id) || ''
-                }),
-                jsx('div', { className: 'text-xs text-(--ui-text-tertiary)', children: 'People add you by this ID — no IP address changes hands. Your daemon publishes its signed endpoint record to the DHT while it runs.' })
-              ]
-            }),
-            jsxs('div', {
-              className: cardCls,
-              children: [
-                jsx('div', { className: sectionTitleCls, children: 'My invite (fallback)' }),
-                jsx('pre', {
-                  className: preCls,
-                  children: state.invite
                 })
               ]
             }),
             jsxs('div', {
-              className: cardCls,
+              className: 'grid grid-cols-3 gap-2',
               children: [
-                jsx('div', { className: sectionTitleCls, children: 'Export' }),
-                jsx('button', {
-                  type: 'button', className: btnCls + ' self-start',
-                  onClick: () =>
-                    act(async () => {
-                      const data = await rest('/export?format=json')
-                      host.notify({ kind: 'info', message: 'Relay export is in your clipboard-free zone: use the CLI `hermes-relay export` to save it to a file.' })
-                      console.log(data.export)
-                    }),
-                  children: 'Export chats (JSON)'
-                })
-              ]
-            }),
-            jsxs('div', {
-              className: dangerCardCls,
-              children: [
-                jsx('div', { className: sectionTitleCls, children: 'Danger zone' }),
-                jsx('button', {
-                  type: 'button', className: dangerBtnCls,
-                  onClick: () => {
-                    if (window.confirm('Delete the whole hermes-relay account? Keys, contacts and messages are wiped.')) {
-                      act(() => post('/delete', { confirm: true }))
-                    }
-                  },
-                  children: 'Delete account…'
-                })
+                jsx(StatTile, { icon: 'comment-discussion', label: 'Conversations', value: conversations.length }),
+                jsx(StatTile, { icon: 'organization', label: 'Contacts', value: acceptedContacts.length }),
+                jsx(StatTile, { icon: 'bell', label: 'Unread', value: unread, accent: unread > 0 })
               ]
             })
           ]
         })
+      ]
+    })
+  }
+
+  const inboxTab = jsxs('div', {
+    className: 'flex min-h-0 gap-3 px-4 pb-4 pt-3',
+    style: wide
+      ? { display: 'grid', gridTemplateColumns: 'minmax(260px, 330px) minmax(0, 1fr)' }
+      : undefined,
+    children: [chatListPane, chatMainPane]
+  })
+
+  // ---- contacts tab --------------------------------------------------------
+
+  const contactsTab = jsxs('div', {
+    className: 'flex flex-col gap-3 px-4 pb-4 pt-3',
+    children: [
+      jsx('div', {
+        className: cardCls,
+        children: [
+          jsx(SectionTitle, { icon: 'person-add', children: 'Add a contact' }),
+          jsx(Textarea, {
+            rows: 2,
+            value: inviteText,
+            placeholder: 'Paste their Relay ID (hr_…), invite token (hr1_…), or host:port address',
+            onChange: e => setInviteText(e.target.value)
+          }),
+          jsx(Input, {
+            value: introText,
+            placeholder: 'Intro message (optional) — shown to them with the request',
+            onChange: e => setIntroText(e.target.value)
+          }),
+          jsxs('div', {
+            className: 'flex flex-wrap items-center gap-2',
+            children: [
+              jsx(Button, {
+                variant: 'default', size: 'sm',
+                disabled: addBusy || !inviteText.trim(),
+                onClick: async () => {
+                  setAddBusy(true)
+                  setAddResult(null)
+                  try {
+                    const r = await post('/add', { invite: inviteText.trim(), intro: introText.trim() || null })
+                    setInviteText('')
+                    setIntroText('')
+                    setAddResult(r)
+                    await load()
+                    toast('success', r && r.status === 'pending_resolution'
+                      ? 'Queued — your daemon will keep trying to resolve it'
+                      : 'Contact request sent')
+                  } catch (e) {
+                    const msg = errText(e)
+                    setError(msg)
+                    toast('error', msg)
+                  } finally {
+                    setAddBusy(false)
+                  }
+                },
+                children: addBusy ? 'Sending…' : 'Send contact request'
+              }),
+              jsx('span', {
+                className: 'text-[11px] text-(--ui-text-tertiary)',
+                children: 'Relay ID needs DHT discovery (may take a minute) — an invite lands immediately.'
+              })
+            ]
+          }),
+          addResult && addResult.note
+            ? jsx('div', {
+                className: 'rounded-lg bg-(--ui-bg-quaternary) px-2.5 py-2 text-[11px] text-(--ui-text-secondary)',
+                children: addResult.note
+              })
+            : null
+        ]
+      }),
+      (state.pending_lookups || []).length
+        ? jsxs('div', {
+            className: cardCls,
+            children: [
+              jsx(SectionTitle, { icon: 'sync', children: `Pending lookups (${state.pending_lookups.length})` }),
+              ...(state.pending_lookups || []).map(row => jsxs('div', {
+                className: 'flex items-center gap-2 rounded-lg border border-(--ui-stroke-secondary) px-3 py-2',
+                children: [
+                  jsx(Codicon, { name: 'loading', size: 13, spinning: true, className: 'text-(--ui-text-tertiary)' }),
+                  jsxs('div', {
+                    className: 'min-w-0 flex-1',
+                    children: [
+                      jsx('div', {
+                        className: 'truncate font-mono text-[11px] text-(--ui-text-secondary)',
+                        title: row.target,
+                        children: row.target
+                      }),
+                      jsx('div', {
+                        className: 'text-[11px] text-(--ui-text-tertiary)',
+                        children: `${row.kind === 'relay_id' ? 'Resolving Relay ID via DHT' : 'Awaiting accept from address'} · queued ${fmtTime(row.created_at)}`
+                      }),
+                      row.intro
+                        ? jsx('div', { className: 'mt-0.5 text-xs text-(--ui-text-secondary)', children: `“${row.intro}”` })
+                        : null
+                    ]
+                  }),
+                  jsx(Button, {
+                    variant: 'ghost', size: 'xs',
+                    onClick: () => act(() => post('/lookups/cancel', { target: row.target }), { ok: 'Lookup cancelled' }),
+                    children: 'Cancel'
+                  })
+                ]
+              }, `${row.kind}-${row.id}`))
+            ]
+          })
+        : null,
+      jsxs('div', {
+        className: 'flex flex-col gap-2',
+        children: [
+          jsxs('div', {
+            className: 'flex items-center gap-2',
+            children: [
+              jsx(SearchField, {
+                placeholder: 'Search contacts',
+                value: contactQuery,
+                onChange: setContactQuery,
+                variant: 'box',
+                containerClassName: 'flex-1'
+              }),
+              jsx('span', {
+                className: 'text-[11px] text-(--ui-text-tertiary)',
+                children: `${filteredContacts.length} of ${(state.contacts || []).length}`
+              })
+            ]
+          }),
+          filteredContacts.length
+            ? filteredContacts.map(c => jsxs('div', {
+                className: cardCls,
+                children: [
+                  jsxs('div', {
+                    className: 'flex items-start gap-2.5',
+                    children: [
+                      jsx(Avatar, { name: c.display, size: 36 }),
+                      jsxs('div', {
+                        className: 'min-w-0 flex-1',
+                        children: [
+                          jsxs('div', {
+                            className: 'flex flex-wrap items-center gap-2',
+                            children: [
+                              jsx('span', { className: 'truncate text-sm font-medium', children: c.display }),
+                              c.label && c.name && c.label !== c.name
+                                ? jsx('span', { className: 'text-[11px] text-(--ui-text-tertiary)', children: `(${c.name})` })
+                                : null,
+                              jsx(Badge, {
+                                variant: c.status === 'accepted' ? 'success' : 'warn',
+                                size: 'xs',
+                                children: c.status === 'accepted' ? 'accepted' : 'pending'
+                              }),
+                              c.pinned
+                                ? jsx(Badge, { variant: 'outline', size: 'xs', children: '📌 strict' })
+                                : null
+                            ]
+                          }),
+                          jsxs('div', {
+                            className: 'mt-0.5 flex items-center gap-1',
+                            children: [
+                              jsx('span', {
+                                className: 'truncate font-mono text-[11px] text-(--ui-text-tertiary)',
+                                title: c.fingerprint,
+                                children: c.fingerprint
+                              }),
+                              jsx(CopyButton, {
+                                text: c.fingerprint,
+                                appearance: 'icon',
+                                buttonSize: 'icon-xs',
+                                title: 'Copy fingerprint'
+                              })
+                            ]
+                          })
+                        ]
+                      })
+                    ]
+                  }),
+                  jsx('div', {
+                    className: 'text-[11px] text-(--ui-text-tertiary)',
+                    children: (c.addresses || []).length
+                      ? `addresses: ${(c.addresses || []).join(', ')}`
+                      : 'no addresses known yet'
+                  }),
+                  jsxs('div', {
+                    className: 'flex flex-wrap items-center gap-1.5',
+                    children: [
+                      jsx(Button, {
+                        variant: 'default', size: 'sm',
+                        disabled: c.status !== 'accepted',
+                        onClick: () => { setTab('inbox'); openThread(c.sign_pub) },
+                        children: jsxs('span', {
+                          className: 'inline-flex items-center gap-1',
+                          children: [jsx(Codicon, { name: 'comment-discussion', size: 12 }), 'Message']
+                        })
+                      }),
+                      jsx(Button, {
+                        variant: 'secondary', size: 'sm',
+                        onClick: () => {
+                          if (manageFor === c.sign_pub) { setManageFor(null); return }
+                          setManageFor(c.sign_pub)
+                          setRenameFor(null)
+                        },
+                        children: 'Manage'
+                      }),
+                      jsx('div', { className: 'flex-1' }),
+                      jsx(DangerButton, {
+                        label: 'Block',
+                        confirmLabel: 'Confirm block',
+                        icon: 'shield',
+                        onConfirm: () => act(() => post('/block', { target: c.sign_pub }), { ok: `Blocked ${c.display}` })
+                      }),
+                      jsx(DangerButton, {
+                        label: 'Remove',
+                        confirmLabel: 'Confirm remove',
+                        icon: 'close',
+                        onConfirm: () => act(() => post('/remove', { contact: c.sign_pub }), { ok: `Removed ${c.display}` })
+                      })
+                    ]
+                  }),
+                  manageFor === c.sign_pub
+                    ? jsxs('div', {
+                        className: 'flex flex-col gap-2 rounded-lg border border-(--ui-stroke-secondary) bg-(--ui-bg-tertiary)/60 p-3',
+                        children: [
+                          jsx('div', { className: monoCls, children: `Relay ID: ${c.relay_id || '—'}` }),
+                          jsxs('div', {
+                            className: 'flex flex-wrap items-center gap-1.5',
+                            children: [
+                              jsx('span', { className: fieldLabelCls, children: 'Try order:' }),
+                              ...(c.addresses || []).map((addr, i) => jsx(Button, {
+                                variant: i === 0 ? 'secondary' : 'chip',
+                                size: 'xs',
+                                onClick: () => act(async () => {
+                                  await post('/prefer', { contact: c.sign_pub, address: addr, strict: preferStrict })
+                                  toast('success', `Preferred address: ${addr}`)
+                                }),
+                                children: `${i === 0 ? '★ ' : ''}${addr}`
+                              }, addr))
+                            ]
+                          }),
+                          jsxs('label', {
+                            className: 'flex items-center gap-2 text-[11px] text-(--ui-text-secondary)',
+                            children: [
+                              jsx(Switch, { size: 'xs', checked: preferStrict, onCheckedChange: setPreferStrict }),
+                              'Strict pin (no fallback to other addresses)'
+                            ]
+                          }),
+                          renameFor === c.sign_pub
+                            ? jsxs('div', {
+                                className: 'flex items-center gap-1.5',
+                                children: [
+                                  jsx(Input, {
+                                    value: renameText,
+                                    placeholder: 'Local display name',
+                                    onChange: e => setRenameText(e.target.value),
+                                    className: 'w-56'
+                                  }),
+                                  jsx(Button, {
+                                    size: 'xs',
+                                    onClick: () => act(async () => {
+                                      await post('/rename', { contact: c.sign_pub, label: renameText.trim() })
+                                      setRenameFor(null)
+                                      toast('success', 'Contact renamed')
+                                    }),
+                                    children: 'Save'
+                                  }),
+                                  jsx(Button, {
+                                    variant: 'ghost', size: 'xs',
+                                    onClick: () => setRenameFor(null),
+                                    children: 'Cancel'
+                                  })
+                                ]
+                              })
+                            : jsx(Button, {
+                                variant: 'secondary', size: 'xs',
+                                onClick: () => { setRenameFor(c.sign_pub); setRenameText(c.label || c.display || '') },
+                                children: jsxs('span', {
+                                  className: 'inline-flex items-center gap-1',
+                                  children: [jsx(Codicon, { name: 'edit', size: 11 }), 'Rename locally']
+                                })
+                              }),
+                          c.status === 'pending_out'
+                            ? jsx(Button, {
+                                variant: 'secondary', size: 'xs',
+                                onClick: () => act(() => post('/resend', { contact: c.sign_pub }), {
+                                  ok: (r) => r && r.request_sent ? 'Request re-sent' : 'Request queued for retry'
+                                }),
+                                children: 'Resend request'
+                              })
+                            : null
+                        ]
+                      })
+                    : null
+                ]
+              }, c.sign_pub))
+            : jsx(EmptyState, {
+                title: contactQuery ? 'No matching contacts' : 'No contacts yet',
+                description: contactQuery ? 'Try a different name or fingerprint.' : 'Paste a Relay ID or invite token above to send a request.'
+              })
+        ]
+      }),
+      jsxs('div', {
+        className: cardCls,
+        children: [
+          jsx(SectionTitle, { icon: 'shield', children: `Blocked (${(state.blocked || []).length})` }),
+          (state.blocked || []).length
+            ? (state.blocked || []).map(b => jsxs('div', {
+                className: 'flex items-center gap-2 rounded-lg border border-(--ui-stroke-secondary) px-3 py-2',
+                children: [
+                  jsx('span', { className: 'truncate text-xs', children: b.display || b.name || b.sign_pub }),
+                  jsx('span', {
+                    className: 'truncate font-mono text-[10px] text-(--ui-text-tertiary)',
+                    children: b.fingerprint || ''
+                  }),
+                  jsx('div', { className: 'flex-1' }),
+                  jsx(Button, {
+                    variant: 'secondary', size: 'xs',
+                    onClick: () => act(() => post('/unblock', { target: b.sign_pub }), { ok: 'Unblocked — a fresh invite is still needed' }),
+                    children: 'Unblock'
+                  })
+                ]
+              }, b.sign_pub))
+            : jsx('div', { className: 'text-xs text-(--ui-text-tertiary)', children: 'Nobody is blocked.' })
+        ]
+      })
+    ]
+  })
+
+  // ---- requests tab --------------------------------------------------------
+
+  const requestsTab = (state.requests || []).length
+    ? jsxs('div', {
+        className: 'flex flex-col gap-2.5 px-4 pb-4 pt-3',
+        children: (state.requests || []).map(r => jsxs('div', {
+          className: cardCls,
+          children: [
+            jsxs('div', {
+              className: 'flex items-start gap-2.5',
+              children: [
+                jsx(Avatar, { name: r.display, size: 36 }),
+                jsxs('div', {
+                  className: 'min-w-0 flex-1',
+                  children: [
+                    jsxs('div', {
+                      className: 'flex flex-wrap items-center gap-2',
+                      children: [
+                        jsx('span', { className: 'truncate text-sm font-medium', children: r.display }),
+                        jsx(Badge, { variant: 'warn', size: 'xs', children: 'wants to connect' })
+                      ]
+                    }),
+                    jsx('div', {
+                      className: 'mt-0.5 truncate font-mono text-[11px] text-(--ui-text-tertiary)',
+                      title: r.fingerprint,
+                      children: r.fingerprint
+                    }),
+                    r.relay_id
+                      ? jsxs('div', {
+                          className: 'mt-0.5 flex items-center gap-1',
+                          children: [
+                            jsx('span', { className: 'truncate font-mono text-[11px] text-(--ui-text-tertiary)', title: r.relay_id, children: r.relay_id }),
+                            jsx(CopyButton, { text: r.relay_id, appearance: 'icon', buttonSize: 'icon-xs', title: 'Copy Relay ID' })
+                          ]
+                        })
+                      : null
+                  ]
+                }),
+                jsx('span', {
+                  className: 'shrink-0 text-[11px] text-(--ui-text-tertiary)',
+                  title: fmtFull(r.created_at),
+                  children: r.created_at ? relativeTime(r.created_at * 1000) : ''
+                })
+              ]
+            }),
+            r.intro
+              ? jsx('div', {
+                  className: 'rounded-lg border-l-2 border-primary/50 bg-(--ui-bg-quaternary) px-3 py-2 text-sm text-(--ui-text-secondary)',
+                  children: `“${r.intro}”`
+                })
+              : null,
+            (r.addresses || []).length
+              ? jsx('div', { className: 'text-[11px] text-(--ui-text-tertiary)', children: `addresses: ${r.addresses.join(', ')}` })
+              : null,
+            jsxs('div', {
+              className: 'flex flex-wrap items-center gap-1.5',
+              children: [
+                jsx(Button, {
+                  variant: 'default', size: 'sm',
+                  onClick: () => act(() => post('/accept', { id: r.id }), { ok: `Accepted ${r.display}` }),
+                  children: jsxs('span', {
+                    className: 'inline-flex items-center gap-1',
+                    children: [jsx(Codicon, { name: 'check', size: 12 }), 'Accept']
+                  })
+                }),
+                jsx(Button, {
+                  variant: 'secondary', size: 'sm',
+                  onClick: () => act(() => post('/decline', { id: r.id }), { ok: 'Request declined' }),
+                  children: 'Decline'
+                }),
+                jsx('div', { className: 'flex-1' }),
+                jsx(DangerButton, {
+                  label: 'Block',
+                  confirmLabel: 'Confirm block',
+                  icon: 'shield',
+                  onConfirm: () => act(() => post('/block', { target: r.sign_pub }), { ok: 'Blocked' })
+                })
+              ]
+            })
+          ]
+        }, r.id))
+      })
+    : jsxs('div', {
+        className: 'px-4 pb-4 pt-3',
+        children: [jsx(EmptyState, {
+          title: 'No pending requests',
+          description: 'Share your Relay ID or invite from Settings so people can request you.'
+        })]
+      })
+
+  // ---- settings tab --------------------------------------------------------
+
+  const settingsTab = jsxs('div', {
+    className: 'flex flex-col gap-3 px-4 pb-4 pt-3',
+    children: [
+      jsxs('div', {
+        className: 'grid gap-3',
+        style: wide ? { gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)' } : undefined,
+        children: [
+          jsxs('div', {
+            className: cardCls,
+            children: [
+              jsx(SectionTitle, { icon: 'key', children: 'My Relay ID' }),
+              jsx('div', { className: monoCls, children: state.relay_id || account.relay_id || '' }),
+              jsxs('div', {
+                className: 'flex flex-wrap items-center gap-2',
+                children: [
+                  jsx(CopyButton, {
+                    text: state.relay_id || account.relay_id || '',
+                    appearance: 'button', buttonSize: 'sm', showLabel: true, label: 'Copy Relay ID'
+                  }),
+                  jsx('span', {
+                    className: 'text-[11px] text-(--ui-text-tertiary)',
+                    children: 'People add you by this ID — no IP changes hands.'
+                  })
+                ]
+              })
+            ]
+          }),
+          jsxs('div', {
+            className: cardCls,
+            children: [
+              jsx(SectionTitle, { icon: 'link', children: 'My invite (fallback)' }),
+              jsx('div', { className: monoCls, children: state.invite }),
+              jsxs('div', {
+                className: 'flex flex-wrap items-center gap-2',
+                children: [
+                  jsx(CopyButton, {
+                    text: state.invite || '',
+                    appearance: 'button', buttonSize: 'sm', showLabel: true, label: 'Copy invite'
+                  }),
+                  jsx('span', {
+                    className: 'text-[11px] text-(--ui-text-tertiary)',
+                    children: 'Works without DHT discovery — lands immediately.'
+                  })
+                ]
+              })
+            ]
+          })
+        ]
+      }),
+      jsxs('div', {
+        className: 'grid gap-3',
+        style: wide ? { gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)' } : undefined,
+        children: [
+          jsxs('div', {
+            className: cardCls,
+            children: [
+              jsxs('div', {
+                className: 'flex items-center justify-between gap-2',
+                children: [
+                  jsx(SectionTitle, { icon: 'gear', children: 'Profile & daemon' }),
+                  settingsDirty
+                    ? jsx(Badge, { variant: 'warn', size: 'xs', children: 'unsaved changes' })
+                    : null
+                ]
+              }),
+              settingsField('Display name', name, setName, { placeholder: 'Your name as others see it' }),
+              settingsField('Advertised addresses — one per line, in try-order', addresses, setAddresses, {
+                multiline: true, rows: 3,
+                hint: 'Only these go into your invite and DHT record.'
+              }),
+              jsxs('div', {
+                className: 'grid gap-3',
+                style: { gridTemplateColumns: 'minmax(0, 1.4fr) minmax(0, 1fr)' },
+                children: [
+                  settingsField('Daemon bind', bind, setBind, { placeholder: '127.0.0.1' }),
+                  settingsField('Daemon port', port, setPort, { placeholder: '8799' })
+                ]
+              }),
+              jsxs('div', {
+                className: 'grid gap-3',
+                style: { gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)' },
+                children: [
+                  settingsField('Retry interval (s)', flush, setFlush, { hint: 'Store-and-forward cadence.' }),
+                  settingsField('Discovery refresh (s)', discoveryInterval, setDiscoveryInterval, { hint: 'Endpoint record refresh.' })
+                ]
+              }),
+              jsxs('label', {
+                className: 'flex items-center gap-2.5',
+                children: [
+                  jsx(Switch, {
+                    checked: discoveryOn,
+                    onCheckedChange: v => { markDirty(); setDiscoveryOn(v) }
+                  }),
+                  jsxs('div', {
+                    className: 'flex flex-col',
+                    children: [
+                      jsx('span', { className: 'text-xs font-medium', children: 'DHT discovery' }),
+                      jsx('span', { className: 'text-[11px] text-(--ui-text-tertiary)', children: 'Publish a signed endpoint record so people can add you by Relay ID. Off = invite-only.' })
+                    ]
+                  })
+                ]
+              })
+            ]
+          }),
+          jsxs('div', {
+            className: cardCls,
+            children: [
+              jsx(SectionTitle, { icon: 'bell', children: 'Notifications & limits' }),
+              jsxs('label', {
+                className: 'flex items-center gap-2.5',
+                children: [
+                  jsx(Switch, { checked: notifyOn, onCheckedChange: v => { markDirty(); setNotifyOn(v) } }),
+                  jsx('span', { className: 'text-xs', children: 'Arrival notifications — Hermes tells me when a message lands' })
+                ]
+              }),
+              jsxs('div', {
+                className: 'flex flex-col gap-1.5 rounded-lg border border-(--ui-stroke-secondary) p-2.5',
+                style: { opacity: notifyOn ? 1 : 0.5 },
+                children: [
+                  jsxs('label', {
+                    className: 'flex items-center gap-2.5',
+                    children: [
+                      jsx(Switch, {
+                        size: 'xs', checked: notifyLocal,
+                        onCheckedChange: v => { markDirty(); setNotifyLocal(v) }
+                      }),
+                      jsx('span', { className: 'text-xs', children: 'Hermes app session (desktop / mobile)' })
+                    ]
+                  }),
+                  jsxs('label', {
+                    className: 'flex items-center gap-2.5',
+                    children: [
+                      jsx(Switch, {
+                        size: 'xs', checked: notifyTelegram,
+                        onCheckedChange: v => { markDirty(); setNotifyTelegram(v) }
+                      }),
+                      jsx('span', { className: 'text-xs', children: 'Telegram (my DM with my agent)' })
+                    ]
+                  }),
+                  notifyTelegram
+                    ? jsx(Input, {
+                        value: notifyChatId,
+                        placeholder: 'Telegram chat id (optional — blank uses your Hermes home channel)',
+                        onChange: e => { markDirty(); setNotifyChatId(e.target.value) }
+                      })
+                    : null
+                ]
+              }),
+              settingsField('Notify poll interval (s)', notifyPoll, setNotifyPoll),
+              jsxs('div', {
+                className: 'grid gap-3',
+                style: { gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)' },
+                children: [
+                  settingsField('Max file size (MB)', maxAttachMb, setMaxAttachMb),
+                  settingsField('Max per message (MB)', maxMsgAttachMb, setMaxMsgAttachMb)
+                ]
+              }),
+              jsx('div', {
+                className: 'text-[11px] text-(--ui-text-tertiary)',
+                children: 'Needs allow_gateway_injection: true for hermes-relay in your Hermes profile config. A Telegram chat must be messaged once before alerts can land.'
+              })
+            ]
+          })
+        ]
+      }),
+      jsxs('div', {
+        className: 'flex flex-wrap items-center gap-2',
+        children: [
+          jsx(Button, {
+            variant: 'default', size: 'sm',
+            disabled: !settingsDirty || savingSettings,
+            onClick: saveSettings,
+            children: jsxs('span', {
+              className: 'inline-flex items-center gap-1',
+              children: [
+                jsx(Codicon, { name: savingSettings ? 'loading' : 'save', size: 12, spinning: savingSettings }),
+                savingSettings ? 'Saving…' : 'Save settings'
+              ]
+            })
+          }),
+          settingsDirty
+            ? jsx(Button, {
+                variant: 'ghost', size: 'xs',
+                onClick: async () => {
+                  dirtyRef.current = false
+                  setSettingsDirty(false)
+                  await load()
+                },
+                children: 'Discard changes'
+              })
+            : null,
+          jsx('span', {
+            className: 'text-[11px] text-(--ui-text-tertiary)',
+            children: 'Bind/port changes need a daemon restart (hermes-relay daemon stop && hermes-relay daemon start).'
+          })
+        ]
+      }),
+      jsxs('div', {
+        className: 'grid gap-3',
+        style: wide ? { gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)' } : undefined,
+        children: [
+          jsxs('div', {
+            className: cardCls,
+            children: [
+              jsx(SectionTitle, { icon: 'export', children: 'Export' }),
+              jsx('div', {
+                className: 'text-xs text-(--ui-text-secondary)',
+                children: 'Copy every chat and account fact as JSON to your clipboard (plaintext — handle with care).'
+              }),
+              jsx(Button, {
+                variant: 'secondary', size: 'sm',
+                disabled: exporting,
+                onClick: exportChats,
+                children: jsxs('span', {
+                  className: 'inline-flex items-center gap-1',
+                  children: [
+                    jsx(Codicon, { name: exporting ? 'loading' : 'copy', size: 12, spinning: exporting }),
+                    exporting ? 'Exporting…' : 'Copy chats JSON'
+                  ]
+                })
+              })
+            ]
+          }),
+          jsxs('div', {
+            className: 'flex flex-col gap-2.5 rounded-xl border border-red-500/30 bg-red-500/[0.04] p-3.5',
+            children: [
+              jsx(SectionTitle, { icon: 'warning', children: 'Danger zone' }),
+              jsx('div', {
+                className: 'text-xs text-(--ui-text-secondary)',
+                children: 'Delete the whole account: keys, contacts, and messages are wiped from this machine. Unrecoverable without a backup.'
+              }),
+              jsx(DangerButton, {
+                label: 'Delete account…',
+                confirmLabel: 'Click again to permanently delete',
+                icon: 'trash',
+                onConfirm: async () => {
+                  try {
+                    await post('/delete', { confirm: true })
+                    setState(null)
+                    setThreadPeer(null)
+                    setThreadData(null)
+                    setThreadGroup(null)
+                    setGroupData(null)
+                    setError('Account deleted. Run `hermes-relay init` in a terminal to create a new one.')
+                    toast('success', 'Relay account deleted')
+                  } catch (e) {
+                    const msg = errText(e)
+                    setError(msg)
+                    toast('error', msg)
+                  }
+                }
+              })
+            ]
+          })
+        ]
+      })
+    ]
+  })
+
+  // ---- assemble ------------------------------------------------------------
+
+  return jsxs('div', {
+    className: 'flex h-full flex-col overflow-hidden text-sm',
+    children: [
+      header,
+      tabBar,
+      error
+        ? jsxs('div', {
+            className: 'mx-4 mt-2 flex items-center gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-500 dark:text-red-300',
+            children: [
+              jsx(Codicon, { name: 'warning', size: 13 }),
+              jsx('span', { className: 'min-w-0 flex-1 break-words', children: error }),
+              jsx('button', {
+                type: 'button', className: 'shrink-0 opacity-70 hover:opacity-100',
+                title: 'Dismiss', onClick: () => setError(''),
+                children: jsx(Codicon, { name: 'close', size: 12 })
+              })
+            ]
+          })
+        : null,
+      jsxs('div', {
+        className: 'min-h-0 flex-1 overflow-y-auto',
+        children: [
+          tab === 'inbox' && inboxTab,
+          tab === 'contacts' && contactsTab,
+          tab === 'requests' && requestsTab,
+          tab === 'settings' && settingsTab
+        ]
+      })
     ]
   })
 }
+
+// ---------------------------------------------------------------------------
+// shared chat list row & stat tile components
+// ---------------------------------------------------------------------------
+
+function ChatRow({ name, preview, ts, unread, active, onClick, group }) {
+  return jsxs('button', {
+    type: 'button',
+    onClick,
+    className: cn(
+      'flex w-full items-center gap-2.5 rounded-xl border px-2.5 py-2 text-left transition',
+      active
+        ? 'border-(--ui-stroke-secondary) bg-(--ui-bg-tertiary) shadow-sm'
+        : 'border-transparent hover:bg-(--chrome-action-hover)'
+    ),
+    children: [
+      jsx(Avatar, { name, size: 34, group }),
+      jsxs('div', {
+        className: 'min-w-0 flex-1',
+        children: [
+          jsxs('div', {
+            className: 'flex items-baseline gap-2',
+            children: [
+              jsx('span', {
+                className: cn('min-w-0 flex-1 truncate text-[13px]', unread ? 'font-semibold' : 'font-medium'),
+                children: name
+              }),
+              ts
+                ? jsx('span', {
+                    className: 'shrink-0 text-[10px] text-(--ui-text-tertiary)',
+                    title: fmtFull(ts),
+                    children: fmtTime(ts)
+                  })
+                : null
+            ]
+          }),
+          jsxs('div', {
+            className: 'flex items-center gap-1.5',
+            children: [
+              jsx('span', {
+                className: cn(
+                  'min-w-0 flex-1 truncate text-[11px]',
+                  unread ? 'text-(--ui-text-secondary)' : 'text-(--ui-text-tertiary)'
+                ),
+                children: preview || 'No messages yet'
+              }),
+              unread
+                ? jsx(Badge, { variant: 'solid', size: 'xs', children: unread })
+                : null
+            ]
+          })
+        ]
+      })
+    ]
+  })
+}
+
+function StatTile({ icon, label, value, accent }) {
+  return jsxs('div', {
+    className: 'flex flex-col gap-0.5 rounded-xl border border-(--ui-stroke-secondary) bg-(--ui-bg-tertiary)/50 px-3 py-2.5',
+    children: [
+      jsxs('div', {
+        className: 'flex items-center gap-1.5 text-[11px] text-(--ui-text-tertiary)',
+        children: [jsx(Codicon, { name: icon, size: 12 }), label]
+      }),
+      jsx('div', {
+        className: cn('text-lg font-semibold tabular-nums', accent && 'text-primary'),
+        children: value
+      })
+    ]
+  })
+}
+
+// ---------------------------------------------------------------------------
+// status-bar chip (unread + daemon at a glance, click to open Relay)
+// ---------------------------------------------------------------------------
+
+function RelayStatusChip() {
+  const [snap, setSnap] = useState(null)
+  useEffect(() => {
+    let alive = true
+    const tick = async () => {
+      if (!CTX || (document && document.hidden)) return
+      try {
+        const data = await rest('/state')
+        if (alive) {
+          setSnap({
+            unread: (data.account && data.account.unread) || 0,
+            health: (data.daemon && data.daemon.health) || 'unknown',
+            requests: (data.requests || []).length
+          })
+        }
+      } catch (e) { /* backend down: leave the chip muted */ }
+    }
+    tick()
+    const t = setInterval(tick, 20000)
+    return () => { alive = false; clearInterval(t) }
+  }, [])
+  const ok = snap && snap.health === 'ok'
+  return jsxs('button', {
+    type: 'button',
+    title: snap
+      ? `Hermes Relay — daemon ${snap.health}${snap.unread ? `, ${snap.unread} unread` : ''}${snap.requests ? `, ${snap.requests} request(s)` : ''}`
+      : 'Hermes Relay',
+    onClick: () => host.navigate(PATH),
+    className: 'inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[0.6875rem] text-(--ui-text-tertiary) transition hover:bg-(--chrome-action-hover) hover:text-(--ui-text-primary)',
+    children: [
+      jsx('span', {
+        className: cn('size-1.5 rounded-full', !snap ? 'bg-(--ui-text-quaternary)' : ok ? 'bg-emerald-500' : 'bg-amber-500')
+      }),
+      jsx('span', { children: 'Relay' }),
+      snap && snap.unread
+        ? jsx('span', {
+            className: 'rounded-full bg-primary px-1.5 py-px text-[10px] font-semibold leading-none text-primary-foreground',
+            children: snap.unread
+          })
+        : null
+    ]
+  })
+}
+
+// ---------------------------------------------------------------------------
+// registration
+// ---------------------------------------------------------------------------
 
 export default {
   id: ID,
   name: 'Hermes Relay',
   register(ctx) {
     CTX = ctx
-    try {
-      ctx.register({
-        id: 'page',
-        area: ROUTES_AREA,
-        data: { path: '/hermes-relay' },
-        render: () => jsx(RelayPage, {})
-      })
-    } catch (e) {
-      console.error('hermes-relay: page registration failed', e)
+    const nav = { id: 'nav', area: SIDEBAR_NAV_AREA, data: { path: PATH, label: 'Relay', codicon: 'mail' } }
+    const page = { id: 'page', area: ROUTES_AREA, data: { path: PATH }, render: () => jsx(RelayPage, {}) }
+    const palette = {
+      id: 'open',
+      area: PALETTE_AREA,
+      data: {
+        id: 'hermes-relay.open',
+        label: 'Open Hermes Relay',
+        keywords: ['relay', 'relay messaging', 'message agent', 'contacts'],
+        run: () => host.navigate(PATH)
+      }
+    }
+    const chip = {
+      id: 'status',
+      area: STATUSBAR_AREAS.right,
+      order: 140,
+      render: () => jsx(RelayStatusChip, {})
     }
     try {
-      ctx.register({
-        id: 'nav',
-        area: SIDEBAR_NAV_AREA,
-        data: { path: '/hermes-relay', label: 'Relay', codicon: 'mail' }
-      })
+      if (typeof ctx.registerMany === 'function') {
+        ctx.registerMany([page, nav, palette, chip])
+      } else {
+        ctx.register(page)
+        ctx.register(nav)
+        ctx.register(palette)
+        ctx.register(chip)
+      }
     } catch (e) {
-      console.error('hermes-relay: nav registration failed', e)
+      console.error('hermes-relay: registration failed', e)
     }
   }
 }
