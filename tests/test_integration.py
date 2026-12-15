@@ -10,7 +10,6 @@ import time
 import pytest
 
 from helpers import Peer, befriend, make_peers
-from hermes_relay.client import RelayClient
 
 
 def _wait_for(fn, timeout=10.0, interval=0.1):

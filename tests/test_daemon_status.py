@@ -42,9 +42,28 @@ def test_health_url_brackets_ipv6_bind():
         "http://127.0.0.1:8799/health"
 
 
+def _can_bind(address: str) -> bool:
+    """True if this host can bind *address* (a bind-specific test needs it)."""
+    import socket
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind((address, 0))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
 def test_status_reports_health_on_specific_bind(tmp_path, capsys):
     """Live regression: daemon bound to 127.0.0.2 (not 127.0.0.1) must
     read healthy via `daemon status`."""
+    if not _can_bind("127.0.0.2"):
+        # macOS ships lo0 as 127.0.0.1 only; 127.0.0.2 is assignable on
+        # Linux (and the CI runner) but not on a stock Mac.
+        pytest.skip("127.0.0.2 is not assignable on this host "
+                    "(alias it to lo0 to run this test locally)")
     home = tmp_path / "relay"
     RelayClient.create(home, name="Probe", addresses=["127.0.0.2:0"],
                        port=0, bind="127.0.0.2")

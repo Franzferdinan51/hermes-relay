@@ -28,7 +28,6 @@ def test_envelope_rejects_stripped_pq_signature():
     """Downgrade resistance: an envelope whose inner packet lost its
     ML-DSA signature (simulating a classical-only sender or a stripping
     relay) must not verify, even with a valid Ed25519 signature."""
-    import json
 
     from hermes_relay.crypto import canonical_json
 

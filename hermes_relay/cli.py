@@ -18,7 +18,7 @@ from pathlib import Path
 
 from .backup import create_backup, inspect_backup, restore_backup
 from .client import RelayClient, RelayError
-from .identity import PIDFILE, data_home, load_keyfile_at, update_keyfile
+from .identity import PIDFILE, data_home, load_keyfile_at
 
 
 def _home(args) -> Path:

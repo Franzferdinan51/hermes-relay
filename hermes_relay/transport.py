@@ -24,7 +24,6 @@ import http.client
 import json
 import urllib.error
 import urllib.request
-from pathlib import Path
 from typing import Protocol
 
 

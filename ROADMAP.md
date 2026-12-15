@@ -163,7 +163,14 @@ first so the history is visible.
         this watch item stays open for periodic re-confirmation, and
         the invite flow remains the fast path.
 
-### Chat-target notifications silently fail for chats the bot has never served (found live 2026-12-12)
+### Chat-target notifications silently fail for chats the bot has never served (found live 2026-12-12) — FIXED
+- **Shipped (commit 5159019):** `InboxNotifier` takes a `session_check`
+  (wired in `hermes_plugin/__init__.py` via `local_sessions`): a chat
+  target with no committed session is skipped entirely — its messages
+  are not marked notified, so delivery resumes once a session exists —
+  and the owner gets one warning through the local target. `notify_targets`
+  is also re-read on every poll now, so settings edits no longer need a
+  gateway restart.
 - **What:** a `chat` notify target (e.g. Telegram home channel) whose
   chat has **no committed human session** on the gateway can never
   receive a notification: the host admits the injection at schedule
