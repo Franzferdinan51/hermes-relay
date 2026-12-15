@@ -189,7 +189,10 @@ def test_mainline_manifest_uses_bencode_targets(monkeypatch):
     assert backend.publish(ident, record)
     raw = canonical_json(record)
     chunks = [raw[i:i + 900] for i in range(0, len(raw), 900)]
-    assert b"".join(stored) == raw
+    # publish() puts the chunks from a thread pool, so the collector's
+    # append order is the completion order, not the chunk order —
+    # compare as a multiset (each chunk is unique: fixed 900-byte slices).
+    assert sorted(stored) == sorted(chunks)
     assert manifest_seen[b"h"] == b"".join(
         _immutable_target(c) for c in chunks)
     assert manifest_seen[b"n"] == len(chunks)
