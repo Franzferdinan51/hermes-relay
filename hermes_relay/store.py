@@ -24,6 +24,7 @@ import time
 import uuid
 from pathlib import Path
 
+from . import pq as _pq
 from .crypto import b64d, b64e, fingerprint_of
 
 SCHEMA = """
@@ -104,6 +105,31 @@ CREATE TABLE IF NOT EXISTS blobs (
     size       INTEGER NOT NULL DEFAULT 0,  -- ciphertext bytes on disk (0 = referenced, not arrived)
     created_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS prekeys_own (
+    id             TEXT PRIMARY KEY,     -- spk/opk id named in bundles
+    kind           TEXT NOT NULL,        -- 'spk' | 'opk'
+    x_pub          TEXT NOT NULL,
+    x_secret_wrapped  TEXT NOT NULL,     -- SecretBox(local_key) ciphertext, b64
+    pq_pub         TEXT NOT NULL,
+    pq_secret_wrapped TEXT NOT NULL,     -- SecretBox(local_key) ciphertext, b64
+    state          TEXT NOT NULL DEFAULT 'fresh',  -- fresh | issued
+    created_at     REAL NOT NULL,
+    expires_at     REAL
+);
+CREATE TABLE IF NOT EXISTS peer_prekeys (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    peer           TEXT NOT NULL,        -- contact sign_pub
+    spk_id         TEXT NOT NULL,
+    spk_x_pub      TEXT NOT NULL,
+    spk_pq_pub     TEXT NOT NULL,
+    spk_expires_at REAL,
+    opk_id         TEXT,                 -- NULL on the SPK-only row
+    opk_x_pub      TEXT,
+    opk_pq_pub     TEXT,
+    used           INTEGER NOT NULL DEFAULT 0,
+    created_at     REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_peer_prekeys_peer ON peer_prekeys(peer, used);
 CREATE INDEX IF NOT EXISTS idx_messages_peer ON messages(peer, ts);
 """
 
@@ -152,6 +178,16 @@ class Store:
             self.conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_messages_group"
                 " ON messages(group_id, ts)")
+        ccols = {row[1] for row in
+                 self.conn.execute("PRAGMA table_info(contacts)")}
+        if "prekey_capable" not in ccols:
+            # Forward secrecy (docs/PREKEYS.md): 1 once the peer has
+            # announced prekey support via its own signed bundle or
+            # contact-accept — never learned from a third party. A
+            # capable contact is never silently downgraded to v1.
+            self.conn.execute(
+                "ALTER TABLE contacts ADD COLUMN"
+                " prekey_capable INTEGER NOT NULL DEFAULT 0")
         gcols = {row[1] for row in
                  self.conn.execute("PRAGMA table_info(groups)")}
         if "left" not in gcols:
@@ -310,6 +346,228 @@ class Store:
             "DELETE FROM contacts WHERE sign_pub=?", (sign_pub,))
         self.conn.commit()
         return cur.rowcount > 0
+
+    def set_prekey_capable(self, sign_pub: str) -> bool:
+        """Pin a contact as prekey-capable (docs/PREKEYS.md). Set
+        only from the peer's own signed bundle / contact-accept —
+        callers own that provenance rule. Deliberately one-way: there
+        is no un-pin, because clearing the flag would make a known-
+        capable contact eligible for static v1 again — the silent
+        downgrade the design forbids."""
+        cur = self.conn.execute(
+            "UPDATE contacts SET prekey_capable=1, updated_at=?"
+            " WHERE sign_pub=?", (time.time(), sign_pub))
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # prekeys — forward secrecy (docs/PREKEYS.md)
+    #
+    # prekeys_own holds OUR SPK/OPK private halves, wrapped under
+    # the keyfile's local_key BY THE STORE ITSELF (add_own_prekey
+    # takes the raw secret + the SecretBox and wraps before any SQL
+    # runs): no code path can persist a plaintext prekey secret, and
+    # the keyfile never contains prekey material, so neither stolen
+    # artifact alone decrypts a v2 envelope. Removal is a hard
+    # DELETE — consumption means the bytes stop existing, which is
+    # the entire point. There is likewise no 'consumed' state: a
+    # spent prekey is a deleted prekey, never a flagged row that
+    # still holds its private halves.
+    #
+    # peer_prekeys holds a contact's published bundle: SPK publics
+    # repeated per row, one row per OPK (plus one opk-less row when
+    # a bundle carries no OPKs). Sender-side, an OPK is marked used
+    # when the envelope is BUILT — store-and-forward retries resend
+    # the identical envelope and must never consume a second one.
+    # ------------------------------------------------------------------
+    def add_own_prekey(self, *, box, prekey_id, kind, x_pub, x_secret,
+                       pq_pub, pq_secret, expires_at=None):
+        """Store one of our prekey pairs. *box* is the account's
+        local SecretBox (keyfile local_key); the raw secrets are
+        wrapped HERE, inside the store, so the wrapped columns can
+        only ever contain SecretBox ciphertext — a caller cannot
+        persist a plaintext secret through this API by mistake."""
+        if kind not in ("spk", "opk"):
+            raise ValueError(f"bad prekey kind {kind!r}")
+        if len(x_secret) != 32 or len(pq_secret) != _pq.MLKEM_SK_LEN:
+            raise ValueError("prekey secret has the wrong length")
+        x_wrapped = b64e(bytes(box.encrypt(bytes(x_secret))))
+        pq_wrapped = b64e(bytes(box.encrypt(bytes(pq_secret))))
+        now = time.time()
+        self.conn.execute(
+            "INSERT INTO prekeys_own(id, kind, x_pub, x_secret_wrapped,"
+            " pq_pub, pq_secret_wrapped, state, created_at, expires_at)"
+            " VALUES (?,?,?,?,?,?, 'fresh', ?,?)"
+            " ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,"
+            " x_pub=excluded.x_pub,"
+            " x_secret_wrapped=excluded.x_secret_wrapped,"
+            " pq_pub=excluded.pq_pub,"
+            " pq_secret_wrapped=excluded.pq_secret_wrapped,"
+            " expires_at=excluded.expires_at",
+            (prekey_id, kind, x_pub, x_wrapped, pq_pub,
+             pq_wrapped, now, expires_at))
+        self.conn.commit()
+        return self.get_own_prekey(prekey_id)
+
+    @staticmethod
+    def unwrap_own_prekey(row, box) -> dict:
+        """Decrypt a prekeys_own row's private halves with the
+        account's local SecretBox. Returns raw secret bytes."""
+        return {"x_secret": box.decrypt(b64d(row["x_secret_wrapped"])),
+                "pq_secret": box.decrypt(b64d(row["pq_secret_wrapped"]))}
+
+    def get_own_prekey(self, prekey_id: str):
+        row = self.conn.execute(
+            "SELECT * FROM prekeys_own WHERE id=?", (prekey_id,)).fetchone()
+        return dict(row) if row else None
+
+    def list_own_prekeys(self, kind: str | None = None,
+                         state: str | None = None):
+        query = "SELECT * FROM prekeys_own"
+        clauses, params = [], []
+        if kind:
+            clauses.append("kind=?")
+            params.append(kind)
+        if state:
+            clauses.append("state=?")
+            params.append(state)
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
+        query += " ORDER BY created_at"
+        return [dict(r) for r in self.conn.execute(query, params)]
+
+    def current_own_spk(self):
+        """Our newest signed prekey (the one bundles advertise)."""
+        row = self.conn.execute(
+            "SELECT * FROM prekeys_own WHERE kind='spk'"
+            " ORDER BY created_at DESC LIMIT 1").fetchone()
+        return dict(row) if row else None
+
+    def mark_own_prekey_issued(self, prekey_id: str,
+                               expires_at: float | None = None) -> bool:
+        """fresh → issued, exactly once (the UPDATE only matches a
+        still-fresh row, so a second issuer gets False). Issuance is
+        when the design's 30-day OPK expiry starts, so it can stamp
+        *expires_at* in the same write. There is deliberately no
+        transition to a 'consumed' state — consumption is
+        delete_own_prekey."""
+        cur = self.conn.execute(
+            "UPDATE prekeys_own SET state='issued',"
+            " expires_at=COALESCE(?, expires_at)"
+            " WHERE id=? AND state='fresh'", (expires_at, prekey_id))
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def delete_own_prekey(self, prekey_id: str) -> bool:
+        """Hard-delete a prekey row (consumption / expiry / rotation
+        past grace). Not a flag: the wrapped secret bytes go away."""
+        cur = self.conn.execute(
+            "DELETE FROM prekeys_own WHERE id=?", (prekey_id,))
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def count_own_prekeys(self, kind: str | None = None,
+                          state: str | None = None) -> int:
+        query = "SELECT COUNT(*) FROM prekeys_own"
+        clauses, params = [], []
+        if kind:
+            clauses.append("kind=?")
+            params.append(kind)
+        if state:
+            clauses.append("state=?")
+            params.append(state)
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
+        return self.conn.execute(query, params).fetchone()[0]
+
+    def save_peer_prekeys(self, peer: str, *, spk_id, spk_x_pub,
+                          spk_pq_pub, spk_expires_at=None, opks=()):
+        """Replace a peer's stored bundle: a fresh verified bundle
+        supersedes the old one (stale OPKs from a superseded bundle
+        must never be spent). *opks* is a list of dicts with
+        id / x_pub / pq_pub. Two guards: OPKs that survive the
+        replacement KEEP their used flag — re-saving the same
+        still-valid bundle must never resurrect a spent one-time
+        prekey — and a failure mid-replacement rolls the whole
+        thing back, never leaving a deleted/partial bundle behind
+        on the shared connection."""
+        opks = list(opks)
+        for opk in opks:  # validate BEFORE any write
+            if not all(k in opk for k in ("id", "x_pub", "pq_pub")):
+                raise ValueError("peer OPK is missing a required field")
+        now = time.time()
+        try:
+            spent = {r[0] for r in self.conn.execute(
+                "SELECT opk_id FROM peer_prekeys WHERE peer=?"
+                " AND used=1 AND opk_id IS NOT NULL", (peer,))}
+            self.conn.execute(
+                "DELETE FROM peer_prekeys WHERE peer=?", (peer,))
+            for opk in opks or [None]:
+                self.conn.execute(
+                    "INSERT INTO peer_prekeys(peer, spk_id, spk_x_pub,"
+                    " spk_pq_pub, spk_expires_at, opk_id, opk_x_pub,"
+                    " opk_pq_pub, used, created_at)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (peer, spk_id, spk_x_pub, spk_pq_pub, spk_expires_at,
+                     opk["id"] if opk else None,
+                     opk["x_pub"] if opk else None,
+                     opk["pq_pub"] if opk else None,
+                     1 if opk and opk["id"] in spent else 0, now))
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+
+    def get_peer_spk(self, peer: str):
+        """The peer's signed-prekey view {spk_id, spk_x_pub,
+        spk_pq_pub, spk_expires_at}, or None if we hold no bundle."""
+        row = self.conn.execute(
+            "SELECT spk_id, spk_x_pub, spk_pq_pub, spk_expires_at"
+            " FROM peer_prekeys WHERE peer=? ORDER BY id LIMIT 1",
+            (peer,)).fetchone()
+        return dict(row) if row else None
+
+    def next_peer_opk(self, peer: str):
+        """The oldest unused OPK we hold for *peer*, or None."""
+        row = self.conn.execute(
+            "SELECT * FROM peer_prekeys WHERE peer=? AND used=0"
+            " AND opk_id IS NOT NULL ORDER BY id LIMIT 1",
+            (peer,)).fetchone()
+        return dict(row) if row else None
+
+    def mark_peer_opk_used(self, peer: str, opk_id: str) -> bool:
+        """Spend one OPK. The UPDATE matches only a still-unused row,
+        so a second spender gets False — one-time means one time,
+        even if two senders race."""
+        cur = self.conn.execute(
+            "UPDATE peer_prekeys SET used=1 WHERE peer=? AND opk_id=?"
+            " AND used=0", (peer, opk_id))
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def take_peer_opk(self, peer: str):
+        """Atomically select AND spend the oldest unused OPK for
+        *peer* (the send path's operation: select-then-mark as two
+        calls would let two senders build envelopes on the same
+        one-time prekey). Returns the OPK row, or None."""
+        opk = self.next_peer_opk(peer)
+        if opk is None:
+            return None
+        if not self.mark_peer_opk_used(peer, opk["opk_id"]):
+            return None
+        opk["used"] = 1
+        return opk
+
+    def count_peer_opks(self, peer: str, unused_only: bool = False) -> int:
+        query = ("SELECT COUNT(*) FROM peer_prekeys WHERE peer=?"
+                 " AND opk_id IS NOT NULL")
+        if unused_only:
+            query += " AND used=0"
+        return self.conn.execute(query, (peer,)).fetchone()[0]
+
+    def clear_peer_prekeys(self, peer: str):
+        self.conn.execute("DELETE FROM peer_prekeys WHERE peer=?", (peer,))
+        self.conn.commit()
 
     # ------------------------------------------------------------------
     # pending-in requests

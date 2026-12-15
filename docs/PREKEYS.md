@@ -1,11 +1,12 @@
 # Forward secrecy via one-time prekeys — design
 
-Status: design only (2026-12-14). This is the design the ROADMAP's
-"Forward secrecy via one-time prekeys (PQXDH-style)" item asked for,
-written before implementation, per the project's design-first rule
-(the same way docs/GROUPS.md preceded group messaging). Nothing here
-is implemented yet; the implementation steps at the end are the
-grabbable pieces.
+Status: design (2026-12-14); implementation steps 1–2 (crypto v2
+agreement + store tables) landed 2026-12-15. Steps 3–7 (protocol,
+daemon, client, integration tests, docs/vectors) remain. This is
+the design the ROADMAP's "Forward secrecy via one-time prekeys
+(PQXDH-style)" item asked for, written before implementation, per
+the project's design-first rule (the same way docs/GROUPS.md
+preceded group messaging).
 
 ## Problem
 

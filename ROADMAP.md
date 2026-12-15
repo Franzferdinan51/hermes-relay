@@ -215,9 +215,22 @@ first so the history is visible.
   resurrect them), hard deletion on consumption, and no silent
   downgrade to v1 for prekey-capable contacts.
 - **Implementation steps (from the design, each landable):**
-  - [ ] crypto.py: prekey pair generation + v2 encrypt/decrypt
-  - [ ] store.py: `prekeys_own` / `peer_prekeys` tables +
-        `contacts.prekey_capable` migration
+  - [x] crypto.py: prekey pair generation + v2 encrypt/decrypt —
+        shipped 2026-12-15 (nightly run): `generate_prekey_pair`,
+        `encrypt_for_v2` / `decrypt_from_v2`, HKDF info
+        `hermes-relay/hybrid-kem/v2`; tests prove OPK + SPK-only
+        round trips, wrong-OPK / stripped-OPK / wrong-sender /
+        tampered-ephemeral failures, and v1↔v2 domain separation.
+  - [x] store.py: `prekeys_own` / `peer_prekeys` tables +
+        `contacts.prekey_capable` migration — shipped 2026-12-15
+        (nightly run). Hardening from the Codex review of the same
+        change: the store wraps own prekey secrets itself (no API
+        path can persist plaintext), the capability pin is one-way
+        (no silent downgrade), peer OPK spends are atomic
+        (`take_peer_opk`, spend-once at the SQL level), bundle
+        re-saves never resurrect spent OPKs and roll back whole on
+        failure, and there is no 'consumed' state — consumption is
+        a hard DELETE via `delete_own_prekey`.
   - [ ] protocol.py: bundle/fetch objects, v2 envelope path
   - [ ] daemon.py: `/v1/prekey-fetch` + rotation/refill
   - [ ] client.py: capability pinning + send-path mode selection

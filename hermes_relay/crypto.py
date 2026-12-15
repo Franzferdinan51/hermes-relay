@@ -193,6 +193,117 @@ class Identity:
         return box.decrypt(b64d(blob["ct"]))
 
 
+# --------------------------------------------------------------------------
+# Forward secrecy: prekeys + the v2 key agreement (docs/PREKEYS.md)
+#
+# v1 above is static-to-static: a stolen keyfile decrypts all recorded
+# traffic. v2 mixes in a recipient *signed prekey* (SPK, medium-term)
+# and, when available, a *one-time prekey* (OPK, consumed per message),
+# plus a fresh ephemeral sender key per message. Private prekey halves
+# are NOT part of Identity — they live in the store, wrapped under the
+# keyfile's local_key, and OPK private halves are hard-deleted on
+# consumption (store.py), so a later keyfile compromise has nothing
+# left to decrypt a consumed-OPK envelope with.
+# --------------------------------------------------------------------------
+
+@dataclass
+class PrekeyPair:
+    """One prekey pair (an SPK or an OPK): X25519 + ML-KEM-768 halves."""
+    x_key: nacl.public.PrivateKey
+    pq_pk: bytes
+    pq_sk: bytes
+
+    @property
+    def x_pub(self) -> bytes:
+        return bytes(self.x_key.public_key)
+
+    @property
+    def x_secret(self) -> bytes:
+        return bytes(self.x_key)
+
+    @property
+    def x_pub_b64(self) -> str:
+        return b64e(self.x_pub)
+
+    @property
+    def pq_pub_b64(self) -> str:
+        return b64e(self.pq_pk)
+
+
+def generate_prekey_pair() -> PrekeyPair:
+    """A fresh X25519 + ML-KEM-768 pair, usable as an SPK or an OPK."""
+    pq_pk, pq_sk = pq.mlkem_keygen()
+    return PrekeyPair(x_key=nacl.public.PrivateKey.generate(),
+                      pq_pk=pq_pk, pq_sk=pq_sk)
+
+
+def _hybrid_key_v2(ss1: bytes, ss2: bytes, ss3: bytes | None,
+                   ss_pq: bytes) -> bytes:
+    """HKDF over ss1 ‖ ss2 ‖ ss3 ‖ ss_pq (ss3 omitted in SPK-only
+    mode) with the v2 info string — domain-separated from v1, so a v1
+    key can never coincide with a v2 key."""
+    ikm = ss1 + ss2 + (ss3 or b"") + ss_pq
+    return _hkdf_sha256(ikm, info=b"hermes-relay/hybrid-kem/v2")
+
+
+def encrypt_for_v2(sender: Identity, spk_x_pub_b64: str,
+                   spk_pq_pub_b64: str, plaintext: bytes,
+                   opk: dict | None = None) -> dict:
+    """v2-encrypt *plaintext* from *sender* to a recipient's prekeys.
+
+    *spk_x_pub_b64* / *spk_pq_pub_b64* are the recipient's signed
+    prekey publics. *opk*, when given, is ``{"x_pub": ..., "pq_pub":
+    ...}`` (b64) for one of the recipient's one-time prekeys — the
+    strong per-message mode; without it the envelope is SPK-only.
+    Returns ``{"eph_pub": ..., "kem_ct": ..., "ct": ...}``; the
+    caller (protocol.py) adds ``spk_id`` / ``opk_id``.
+    """
+    spk_x_pub = b64d(spk_x_pub_b64)
+    eph = nacl.public.PrivateKey.generate()
+    ss1 = nacl.bindings.crypto_scalarmult(bytes(eph), spk_x_pub)
+    ss2 = nacl.bindings.crypto_scalarmult(bytes(sender.box_key), spk_x_pub)
+    if opk is not None:
+        ss3 = nacl.bindings.crypto_scalarmult(bytes(eph), b64d(opk["x_pub"]))
+        kem_ct, ss_pq = pq.mlkem_encaps(b64d(opk["pq_pub"]))
+    else:
+        ss3 = None
+        kem_ct, ss_pq = pq.mlkem_encaps(b64d(spk_pq_pub_b64))
+    box = nacl.secret.SecretBox(_hybrid_key_v2(ss1, ss2, ss3, ss_pq))
+    return {"eph_pub": b64e(bytes(eph.public_key)),
+            "kem_ct": b64e(kem_ct),
+            "ct": b64e(bytes(box.encrypt(plaintext)))}
+
+
+def decrypt_from_v2(sender_box_pub_b64: str, blob: dict, *,
+                    spk_x_secret: bytes, spk_pq_secret: bytes,
+                    opk_x_secret: bytes | None = None,
+                    opk_pq_secret: bytes | None = None) -> bytes:
+    """v2-decrypt a blob produced by :func:`encrypt_for_v2`.
+
+    The caller supplies the private halves named by the envelope:
+    the SPK always, plus the OPK pair iff the envelope carries an
+    ``opk_id``. Passing only one OPK half is a programming error and
+    raises ValueError. Decapsulating an OPK-mode envelope with the
+    SPK's PQ half (a stripped-``opk_id`` downgrade) yields the wrong
+    shared secret and the SecretBox open fails — there is no path
+    that silently falls back.
+    """
+    if (opk_x_secret is None) != (opk_pq_secret is None):
+        raise ValueError("OPK halves must be supplied together or not at all")
+    eph_pub = b64d(blob["eph_pub"])
+    ss1 = nacl.bindings.crypto_scalarmult(spk_x_secret, eph_pub)
+    ss2 = nacl.bindings.crypto_scalarmult(spk_x_secret,
+                                          b64d(sender_box_pub_b64))
+    if opk_x_secret is not None:
+        ss3 = nacl.bindings.crypto_scalarmult(opk_x_secret, eph_pub)
+        ss_pq = pq.mlkem_decaps(opk_pq_secret, b64d(blob["kem_ct"]))
+    else:
+        ss3 = None
+        ss_pq = pq.mlkem_decaps(spk_pq_secret, b64d(blob["kem_ct"]))
+    box = nacl.secret.SecretBox(_hybrid_key_v2(ss1, ss2, ss3, ss_pq))
+    return box.decrypt(b64d(blob["ct"]))
+
+
 def verify_signature(sign_pub_b64: str, obj: dict, sig_b64: str) -> bool:
     """Verify the Ed25519 half over the canonical form of *obj*."""
     try:
