@@ -231,7 +231,31 @@ first so the history is visible.
         re-saves never resurrect spent OPKs and roll back whole on
         failure, and there is no 'consumed' state — consumption is
         a hard DELETE via `delete_own_prekey`.
-  - [ ] protocol.py: bundle/fetch objects, v2 envelope path
+  - [x] protocol.py: bundle/fetch objects, v2 envelope path —
+        shipped 2026-12-16 (nightly run): `build_prekey_bundle` /
+        `verify_prekey_bundle` (dual-signed whole object; sender
+        pinned to the contact card, key lengths, SPK expiry,
+        duplicate-OPK rejection), `build_prekey_fetch` /
+        `verify_prekey_fetch` (dual-signed, 900 s freshness window),
+        `build_message_envelope(prekey=…)` v2 path, and
+        `open_message_envelope` dispatching on `eph_pub` via a
+        `prekey_lookup` callback — no v1 fallback for v2 envelopes,
+        OPK consumed (via `on_prekey_consumed`) only on a successful
+        SecretBox open, before payload verification; a failed open
+        consumes nothing. Tests incl. stripped-`opk_id` downgrade,
+        verbatim replay after consumption, and a store-backed
+        lookup proving the consumed OPK row is hard-deleted.
+        Review lane (Juno subagent standing in for Codex — the VM
+        Codex install was wiped and the Mac seat was not used at
+        02:00) found 2 medium + 2 low gaps, all fixed in the same
+        commit: an `opk_id` injected onto a captured SPK-only
+        envelope could burn an unused OPK (protocol layer now
+        requires OPK halves behind any named `opk_id`), bundles
+        with missing/NaN SPK expiry or a stale signed `ts` verified
+        (finite expiry + 30-day bundle age now required), a NaN
+        fetch `ts` bypassed the freshness window, and duplicate OPK
+        key material under different ids was accepted (ids AND key
+        pairs must now be unique, OPK keys distinct from the SPK).
   - [ ] daemon.py: `/v1/prekey-fetch` + rotation/refill
   - [ ] client.py: capability pinning + send-path mode selection
   - [ ] integration tests incl. stolen-keyfile simulation

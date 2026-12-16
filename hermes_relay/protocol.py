@@ -23,11 +23,13 @@ hybrid encryption and dual signatures, not from the channel.
 from __future__ import annotations
 
 import json
+import math
 import time
 import uuid
 
 from . import PROTOCOL_VERSION, pq
-from .crypto import (Identity, b64d, b64e, canonical_json, verify_dual)
+from .crypto import (Identity, b64d, b64e, canonical_json,
+                     decrypt_from_v2, encrypt_for_v2, verify_dual)
 
 INVITE_PREFIX = "hr1_"
 
@@ -157,6 +159,140 @@ def verify_contact_accept(acc: dict) -> bool:
 
 
 # --------------------------------------------------------------------------
+# Prekey bundles + fetch (docs/PREKEYS.md, implementation step 3)
+#
+# A bundle is the recipient's dual-signed offer of one signed prekey
+# (SPK) plus a batch of one-time prekeys (OPKs). A fetch is the
+# dual-signed request an accepted contact sends to get one. Both are
+# signed over the whole object (canonical form, §2) — a bundle that
+# fails either signature half, names a different sender than the
+# pinned contact card, carries malformed key material, or advertises
+# an expired SPK is discarded entire, never partially applied.
+# --------------------------------------------------------------------------
+
+PREKEY_FETCH_WINDOW = 900.0  # seconds of clock skew a fetch tolerates
+# A bundle is discarded entire when stale: its signed ts may be at
+# most one SPK lifetime old (bundles are fetched fresh or piggybacked
+# on an accept, so a legitimately old bundle does not exist), and a
+# bundle may carry at most a full OPK pool of one-time prekeys.
+BUNDLE_MAX_AGE = 30 * 86400.0
+BUNDLE_MAX_OPKS = 100
+
+
+def _valid_prekey_public(x_pub_b64, pq_pub_b64) -> bool:
+    try:
+        return len(b64d(x_pub_b64)) == 32 \
+            and len(b64d(pq_pub_b64)) == pq.MLKEM_PK_LEN
+    except Exception:
+        return False
+
+
+def build_prekey_bundle(identity: Identity, spk: dict, opks=(),
+                        ts: float | None = None) -> dict:
+    """Dual-signed bundle advertising *spk* and *opks*.
+
+    *spk* is ``{"id", "x_pub", "pq_pub", "expires"}`` and each opk is
+    ``{"id", "x_pub", "pq_pub"}`` (all publics base64) — exactly the
+    public halves of the pairs the store holds privately."""
+    bundle = {
+        "v": PROTOCOL_VERSION,
+        "type": "prekey_bundle",
+        "from": identity.sign_pub_b64,
+        "spk": {"id": spk["id"], "x_pub": spk["x_pub"],
+                "pq_pub": spk["pq_pub"], "expires": spk.get("expires")},
+        "opks": [{"id": o["id"], "x_pub": o["x_pub"],
+                  "pq_pub": o["pq_pub"]} for o in opks],
+        "ts": ts if ts is not None else time.time(),
+    }
+    bundle.update(identity.sign_dual(bundle))
+    return bundle
+
+
+def verify_prekey_bundle(bundle: dict, sender_card: dict,
+                         now: float | None = None) -> bool:
+    """Verify a bundle against the pinned *sender_card*: shape, key
+    lengths, SPK not expired, ``from`` is the card's key, and BOTH
+    signature halves over the whole object."""
+    try:
+        if bundle.get("v") != PROTOCOL_VERSION \
+                or bundle.get("type") != "prekey_bundle":
+            return False
+        if bundle.get("from") != sender_card.get("sign_pub"):
+            return False
+        now = now if now is not None else time.time()
+        ts = float(bundle.get("ts") or 0)
+        if not math.isfinite(ts) or ts > now + PREKEY_FETCH_WINDOW \
+                or now - ts > BUNDLE_MAX_AGE:
+            return False
+        spk = bundle.get("spk") or {}
+        if not spk.get("id") \
+                or not _valid_prekey_public(spk.get("x_pub", ""),
+                                            spk.get("pq_pub", "")):
+            return False
+        # The SPK MUST carry a finite expiry (the design's 30-day
+        # lifetime): a missing/NaN expiry would make it immortal.
+        expires = float(spk.get("expires"))
+        if not math.isfinite(expires) or expires <= now:
+            return False
+        opks = bundle.get("opks")
+        if not isinstance(opks, list) or len(opks) > BUNDLE_MAX_OPKS:
+            return False
+        seen_ids = {spk["id"]}
+        seen_keys = {(spk["x_pub"], spk["pq_pub"])}
+        for opk in opks:
+            key_pair = (opk.get("x_pub"), opk.get("pq_pub"))
+            if not opk.get("id") or opk["id"] in seen_ids \
+                    or key_pair in seen_keys \
+                    or not _valid_prekey_public(opk.get("x_pub", ""),
+                                                opk.get("pq_pub", "")):
+                return False
+            seen_ids.add(opk["id"])
+            seen_keys.add(key_pair)
+        return verify_dual(bundle["from"],
+                           sender_card.get("mldsa_pub", ""), bundle,
+                           bundle.get("sig", ""), bundle.get("pq_sig", ""))
+    except Exception:
+        return False
+
+
+def build_prekey_fetch(identity: Identity, my_addresses,
+                       ts: float | None = None) -> dict:
+    """Dual-signed prekey-fetch request; ``from`` carries our full
+    card so the peer can pin the request to a known contact."""
+    req = {
+        "v": PROTOCOL_VERSION,
+        "type": "prekey_fetch",
+        "from": identity.public_card(my_addresses),
+        "ts": ts if ts is not None else time.time(),
+    }
+    req.update(identity.sign_dual(req))
+    return req
+
+
+def verify_prekey_fetch(req: dict, now: float | None = None) -> bool:
+    """Shape, valid embedded card, fresh timestamp, both signature
+    halves. (That the requester is an accepted, unblocked contact is
+    the daemon's check — it owns the store.)"""
+    try:
+        if req.get("v") != PROTOCOL_VERSION \
+                or req.get("type") != "prekey_fetch":
+            return False
+        card = req.get("from") or {}
+        if not valid_card(card):
+            return False
+        ts = float(req.get("ts") or 0)
+        if not math.isfinite(ts) or abs(
+                (now if now is not None else time.time()) - ts) \
+                > PREKEY_FETCH_WINDOW:
+            return False
+        return verify_dual(card.get("sign_pub", ""),
+                           card.get("mldsa_pub", ""), req,
+                           req.get("sig", ""), req.get("pq_sig", ""))
+    except Exception:
+        return False
+
+
+# --------------------------------------------------------------------------
 # Message envelopes
 # --------------------------------------------------------------------------
 
@@ -164,7 +300,8 @@ def build_message_envelope(identity: Identity, peer_card: dict,
                            body: str, msg_id: str | None = None,
                            ts: float | None = None,
                            attachments: list | None = None,
-                           group: dict | None = None
+                           group: dict | None = None,
+                           prekey: dict | None = None
                            ) -> tuple[dict, dict]:
     """Returns (envelope_to_send, inner_payload).
 
@@ -178,7 +315,15 @@ def build_message_envelope(identity: Identity, peer_card: dict,
     *group* is the group fan-out block (docs/GROUPS.md): {id, name,
     members} where members is the full roster of sign_pubs including
     the sender. It rides inside the payload the same way — a peer
-    that predates groups ignores it and shows a plain 1:1 message."""
+    that predates groups ignores it and shows a plain 1:1 message.
+
+    *prekey* (docs/PREKEYS.md) switches the outer encryption to the
+    v2 agreement: {"spk_id", "spk_x_pub", "spk_pq_pub", "opk"} where
+    *opk* is {"id", "x_pub", "pq_pub"} or None for SPK-only mode.
+    The inner signed payload is byte-for-byte the v1 format either
+    way. Choosing v1 vs v2 — and never downgrading a prekey-capable
+    contact — is the client's job (step 5); this layer just builds
+    what it is asked for."""
     inner = {
         "id": msg_id or uuid.uuid4().hex,
         "ts": ts if ts is not None else time.time(),
@@ -197,19 +342,76 @@ def build_message_envelope(identity: Identity, peer_card: dict,
         "from": identity.sign_pub_b64,
         "to": peer_card["sign_pub"],
     }
-    envelope.update(identity.encrypt_for(peer_card, canonical_json(packet)))
+    if prekey is not None:
+        opk = prekey.get("opk")
+        envelope.update(encrypt_for_v2(
+            identity, prekey["spk_x_pub"], prekey["spk_pq_pub"],
+            canonical_json(packet),
+            opk={"x_pub": opk["x_pub"], "pq_pub": opk["pq_pub"]}
+            if opk else None))
+        envelope["spk_id"] = prekey["spk_id"]
+        if opk:
+            envelope["opk_id"] = opk["id"]
+    else:
+        envelope.update(identity.encrypt_for(peer_card,
+                                             canonical_json(packet)))
     return envelope, inner
 
 
 def open_message_envelope(identity: Identity, envelope: dict,
-                          sender_card: dict) -> dict | None:
+                          sender_card: dict,
+                          prekey_lookup=None,
+                          on_prekey_consumed=None) -> dict | None:
     """Decrypt + dual-verify an incoming envelope. Returns the inner
     payload, or None on any failure (callers treat all failures alike —
-    silently)."""
+    silently).
+
+    v2 envelopes (carrying ``eph_pub``, docs/PREKEYS.md) dispatch to
+    the prekey path: *prekey_lookup(spk_id, opk_id)* must return the
+    private halves as {"spk_x_secret", "spk_pq_secret"[, "opk_x_secret",
+    "opk_pq_secret"]} raw bytes, or None for unknown/expired ids. With
+    no lookup supplied a v2 envelope simply fails to open — there is
+    no fallback to the v1 static path for an envelope that announced
+    prekeys. On a SUCCESSFUL SecretBox open of an OPK envelope,
+    *on_prekey_consumed(opk_id)* fires immediately, before payload
+    signature verification (the prekey has done its one job); an
+    envelope that fails to open never consumes."""
     try:
         if envelope.get("v") != PROTOCOL_VERSION:
             return None
-        raw = identity.decrypt_from(sender_card["box_pub"], envelope)
+        if "eph_pub" in envelope:
+            if prekey_lookup is None:
+                return None
+            spk_id = envelope.get("spk_id")
+            opk_id = envelope.get("opk_id")
+            if not spk_id:
+                return None
+            secrets = prekey_lookup(spk_id, opk_id)
+            if not secrets:
+                return None
+            # The lookup's secrets must match what the envelope
+            # claims: an opk_id with no OPK halves behind it (e.g.
+            # one injected onto a captured SPK-only envelope, whose
+            # outer fields are unsigned) must fail here — never open
+            # SPK-only and still fire the consumption callback, which
+            # would let replays burn the OPK pool one id at a time.
+            # Symmetrically, OPK halves returned for an envelope
+            # that names no OPK are ignored, never fed into the KDF.
+            if opk_id is not None and (not secrets.get("opk_x_secret")
+                                       or not secrets.get("opk_pq_secret")):
+                return None
+            raw = decrypt_from_v2(
+                sender_card["box_pub"], envelope,
+                spk_x_secret=secrets["spk_x_secret"],
+                spk_pq_secret=secrets["spk_pq_secret"],
+                opk_x_secret=secrets.get("opk_x_secret")
+                if opk_id is not None else None,
+                opk_pq_secret=secrets.get("opk_pq_secret")
+                if opk_id is not None else None)
+            if opk_id and on_prekey_consumed is not None:
+                on_prekey_consumed(opk_id)
+        else:
+            raw = identity.decrypt_from(sender_card["box_pub"], envelope)
         packet = json.loads(raw)
         inner = packet["payload"]
         if not verify_dual(envelope["from"], sender_card["mldsa_pub"],
