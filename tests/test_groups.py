@@ -290,3 +290,57 @@ def test_incoming_copy_for_left_group_files_as_plain_1to1(trio):
     assert row["group_id"] is None
     with pytest.raises(RelayError):
         bob.client.group_thread(group["id"])
+
+
+def test_list_groups_skips_rescan_until_new_message(trio):
+    """Repeat list_groups() must not rescan the ungrouped window
+    (group_scanned), and a newly arrived group copy must invalidate
+    the flag so the next call files it. Regression test for the
+    ~108ms/list_groups re-decrypt of up to 300 incoming messages."""
+    alice, bob, carol = trio
+    group = alice.client.create_group("Weekend", ["Bob", "Carol"])
+    alice.client.send_group(group["id"], "first")
+
+    # First list files the group copy (full backfill scan).
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        known = bob.client.list_groups()
+        if known:
+            break
+        time.sleep(0.2)
+    assert [g["id"] for g in known] == [group["id"]]
+
+    calls = []
+    orig = bob.client._present
+
+    def spy(msg):
+        calls.append(msg["id"])
+        return orig(msg)
+
+    bob.client._present = spy
+    try:
+        # Unchanged store: no rescan, no re-decrypt.
+        assert [g["id"] for g in bob.client.list_groups()] == [group["id"]]
+        assert calls == []
+
+        # New group copy arrives (daemon ingress clears the flags):
+        # the next list must rescan and file it.
+        alice.client.send_group(group["id"], "second")
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            n = bob.client.store.conn.execute(
+                "SELECT COUNT(*) FROM messages WHERE direction='in'"
+                " AND group_id IS NULL").fetchone()[0]
+            if n >= 1:
+                break
+            time.sleep(0.2)
+        assert n >= 1
+        calls.clear()
+        assert [g["id"] for g in bob.client.list_groups()] == [group["id"]]
+        assert calls  # the invalidated scan ran again
+    finally:
+        del bob.client._present
+
+    thread = bob.client.group_thread(group["id"])
+    bodies = [m["body"] for m in thread["messages"]]
+    assert "first" in bodies and "second" in bodies

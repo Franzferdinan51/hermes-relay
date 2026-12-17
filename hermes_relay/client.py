@@ -1097,9 +1097,21 @@ class RelayClient:
     def _backfill_groups(self):
         """Open recent unfiled incoming messages once so any group
         copies among them land in their group (the filing happens as
-        a side effect of _present)."""
+        a side effect of _present).
+
+        Skipped entirely when every group is marked scanned
+        (store.group_scanned): plain 1:1 incoming messages never
+        leave the ungrouped window, so an unguarded rescan here
+        re-decrypted up to 300 messages on every list_groups().
+        The flags are cleared on any new incoming message or group
+        change (store side), so a skipped scan cannot hide a group
+        copy that arrived since the last completed scan."""
+        if not self.store.group_scan_pending():
+            return
+        expected = self.store.count_messages()
         for msg in self.store.ungrouped_incoming():
             self._present(msg)
+        self.store.mark_groups_scanned(expected)
 
     # One fan-out lands in the store as one outgoing row per member
     # (each copy has its own delivery state — that part is real).

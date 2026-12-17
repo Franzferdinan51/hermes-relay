@@ -93,7 +93,8 @@ CREATE TABLE IF NOT EXISTS groups (
     name       TEXT NOT NULL DEFAULT '',
     members    TEXT NOT NULL DEFAULT '[]', -- JSON list of sign_pubs (incl. owner)
     created_at REAL NOT NULL,
-    updated_at REAL NOT NULL
+    updated_at REAL NOT NULL,
+    group_scanned INTEGER NOT NULL DEFAULT 0 -- 1 = client backfill scan is current for this group
 );
 CREATE TABLE IF NOT EXISTS blobs (
     blob_id    TEXT PRIMARY KEY,        -- sha256(ciphertext) hex
@@ -161,6 +162,16 @@ class Store:
             self.conn.execute(
                 "ALTER TABLE groups ADD COLUMN"
                 " left INTEGER NOT NULL DEFAULT 0")
+        if "group_scanned" not in gcols:
+            # Backfill-scan watermark (client._backfill_groups): 1 once
+            # a scan has filed every incoming group copy currently in
+            # the store, 0 = unscanned. Existing rows get 0, so the
+            # first pass after the upgrade scans as before; repeat
+            # list_groups() calls then skip the rescan until a new
+            # incoming message or a group change clears the flag.
+            self.conn.execute(
+                "ALTER TABLE groups ADD COLUMN"
+                " group_scanned INTEGER NOT NULL DEFAULT 0")
         self.conn.commit()
 
     def close(self):
@@ -548,6 +559,12 @@ class Store:
                  status, receipt_sig,
                  json.dumps(attachments) if attachments else None,
                  group_id))
+            if direction == "in":
+                # A new incoming message may be a group copy the
+                # backfill scan has not filed yet: every group's
+                # scanned flag is stale until the client rescans.
+                self.conn.execute(
+                    "UPDATE groups SET group_scanned=0")
             self.conn.commit()
             return True
         except sqlite3.IntegrityError:
@@ -643,11 +660,12 @@ class Store:
     # ------------------------------------------------------------------
     def upsert_group(self, *, group_id, name, members, ts):
         self.conn.execute(
-            "INSERT INTO groups(id, name, members, created_at, updated_at)"
-            " VALUES (?,?,?,?,?)"
+            "INSERT INTO groups(id, name, members, created_at, updated_at,"
+            " group_scanned)"
+            " VALUES (?,?,?,?,?,0)"
             " ON CONFLICT(id) DO UPDATE SET"
             " name=excluded.name, members=excluded.members,"
-            " updated_at=excluded.updated_at",
+            " updated_at=excluded.updated_at, group_scanned=0",
             (group_id, name or "", json.dumps(list(members or [])), ts, ts))
         self.conn.commit()
 
@@ -657,6 +675,7 @@ class Store:
         if row is None:
             return None
         data = dict(row)
+        data.pop("group_scanned", None)
         data["members"] = json.loads(data["members"] or "[]")
         return data
 
@@ -669,9 +688,43 @@ class Store:
         out = []
         for row in rows:
             data = dict(row)
+            data.pop("group_scanned", None)
             data["members"] = json.loads(data["members"] or "[]")
             out.append(data)
         return out
+
+    def group_scan_pending(self) -> bool:
+        """True when the client's incoming backfill scan may have
+        work to do: some group this side still belongs to is marked
+        unscanned, or there are no such groups yet (a group copy
+        could be hiding unfiled in the incoming window). All groups
+        scanned -> the scan is skipped entirely."""
+        row = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM groups WHERE left=0").fetchone()
+        if not row["n"]:
+            return True
+        row = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM groups"
+            " WHERE left=0 AND group_scanned=0").fetchone()
+        return row["n"] > 0
+
+    def count_messages(self) -> int:
+        return self.conn.execute(
+            "SELECT COUNT(*) FROM messages").fetchone()[0]
+
+    def mark_groups_scanned(self, expected_count: int) -> bool:
+        """Mark every group scanned — but only if the message count
+        is still the snapshot the scan started from. One statement,
+        so a message inserted (and flags cleared) by the daemon
+        connection mid-scan cannot be overwritten back to scanned:
+        either its commit landed first and the count mismatch
+        leaves the flags at 0, or it lands after and clears them."""
+        cur = self.conn.execute(
+            "UPDATE groups SET group_scanned=1"
+            " WHERE (SELECT COUNT(*) FROM messages)=?",
+            (expected_count,))
+        self.conn.commit()
+        return cur.rowcount > 0
 
     def mark_group_left(self, group_id: str) -> bool:
         """Flag a group as left (docs/GROUPS.md). Local-only: the
@@ -679,7 +732,8 @@ class Store:
         and resolving, and later copies addressed to it file as
         plain 1:1 messages."""
         cur = self.conn.execute(
-            "UPDATE groups SET left=1, updated_at=? WHERE id=?",
+            "UPDATE groups SET left=1, group_scanned=0, updated_at=?"
+            " WHERE id=?",
             (time.time(), group_id))
         self.conn.commit()
         return cur.rowcount > 0

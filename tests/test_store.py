@@ -121,3 +121,66 @@ def test_list_messages_returns_newest_in_order(tmp_path):
                           peer_box="boxpub")
     msgs = store.list_messages(peer="peerpub", limit=3)
     assert [m["ts"] for m in msgs] == [2.0, 3.0, 4.0]
+
+
+def test_group_scanned_migration_and_lifecycle(tmp_path):
+    """group_scanned migration on a pre-column DB + flag lifecycle.
+
+    Pre-existing rows must start unscanned (0), reopening must be a
+    no-op, a completed scan marks scanned, and both a new incoming
+    message and a group change invalidate the flag again (outgoing
+    messages must not). The flag never leaks into get/list shapes."""
+    db = tmp_path / "old.db"
+    con = sqlite3.connect(db)
+    con.execute(
+        "CREATE TABLE groups (id TEXT PRIMARY KEY,"
+        " name TEXT NOT NULL DEFAULT '',"
+        " members TEXT NOT NULL DEFAULT '[]',"
+        " created_at REAL NOT NULL, updated_at REAL NOT NULL)")
+    con.execute(
+        "INSERT INTO groups(id, name, members, created_at, updated_at)"
+        " VALUES ('g1', 'Old', '[]', 1, 1)")
+    con.commit()
+    con.close()
+
+    store = Store(db)
+    cols = [r[1] for r in store.conn.execute("PRAGMA table_info(groups)")]
+    assert "group_scanned" in cols and "left" in cols
+    row = store.conn.execute(
+        "SELECT group_scanned FROM groups WHERE id='g1'").fetchone()
+    assert row[0] == 0  # pre-existing rows start unscanned
+    store.close()
+
+    store = Store(db)  # second open: idempotent, values kept
+    store.upsert_group(group_id="g2", name="Two", members=["a"], ts=2)
+    assert store.group_scan_pending()
+
+    assert store.mark_groups_scanned(store.count_messages())
+    assert not store.group_scan_pending()
+
+    # Outgoing mail is not a scan input: flag stays clean.
+    store.add_message(msg_id="out1", peer="p", direction="out", ts=3,
+                      status="queued")
+    assert not store.group_scan_pending()
+
+    # A new incoming message invalidates; a stale snapshot must not
+    # be able to mark the groups scanned again.
+    snap = store.count_messages()
+    store.add_message(msg_id="in1", peer="p", direction="in", ts=4,
+                      status="unread")
+    assert store.group_scan_pending()
+    assert not store.mark_groups_scanned(snap)
+    assert store.group_scan_pending()
+    assert store.mark_groups_scanned(store.count_messages())
+    assert not store.group_scan_pending()
+
+    # A group contents change invalidates too.
+    store.upsert_group(group_id="g2", name="Two renamed", members=["a"],
+                       ts=6)
+    assert store.group_scan_pending()
+
+    # Returned shapes are unchanged: no flag leak.
+    g2 = store.get_group("g2")
+    assert g2["name"] == "Two renamed"
+    assert "group_scanned" not in g2
+    assert all("group_scanned" not in g for g in store.list_groups())
