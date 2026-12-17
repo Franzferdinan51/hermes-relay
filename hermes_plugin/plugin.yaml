@@ -41,6 +41,11 @@ provides_tools:
   - relay_update_settings
 provides_hooks: []
 requires_env: []
+# Also declared in pyproject.toml next to this file (which takes precedence in
+# current Hermes; this list is the fallback for builders that read only the manifest).
+python_dependencies:
+  - "pqcrypto>=1.0,<2.0"
+  - "PyNaCl>=1.5.0,<2.0"
 config_schema:
   # These fields mirror the relay account (~/.hermes-relay), which is
   # the single source of truth: the plugin publishes the account's

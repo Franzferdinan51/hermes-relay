@@ -10,10 +10,39 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 
 _CLIENT = None
 _IMPORT_ERROR = None
+
+
+def _fallback_relay_client():
+    """Import RelayClient from the ~/hermes-relay-src checkout.
+
+    The editable core install from that checkout is in no env manifest,
+    so an env rebuild can drop it while the checkout itself survives.
+    Retry once with the checkout on sys.path before giving up.
+    """
+    candidates = []
+    env_src = os.environ.get("HERMES_RELAY_SRC")
+    if env_src:
+        candidates.append(Path(env_src))
+    candidates.append(Path.home() / "hermes-relay-src")
+    for src in candidates:
+        if not (src / "hermes_relay" / "client.py").is_file():
+            continue
+        for name in [n for n in sys.modules
+                     if n == "hermes_relay" or n.startswith("hermes_relay.")]:
+            del sys.modules[name]
+        if str(src) not in sys.path:
+            sys.path.insert(0, str(src))
+        try:
+            from hermes_relay.client import RelayClient
+            return RelayClient
+        except ImportError:
+            continue
+    return None
 
 
 def _client():
@@ -26,12 +55,14 @@ def _client():
     try:
         from hermes_relay.client import RelayClient
     except ImportError:
-        _IMPORT_ERROR = (
-            "hermes-relay is not installed in this Python environment. "
-            "Install it with: pip install hermes-relay  (or from "
-            "https://github.com/Franzferdinan51/hermes-relay), then run "
-            "`hermes-relay init` once to create the local account.")
-        raise RuntimeError(_IMPORT_ERROR)
+        RelayClient = _fallback_relay_client()
+        if RelayClient is None:
+            _IMPORT_ERROR = (
+                "hermes-relay is not installed in this Python environment. "
+                "Install it with: pip install hermes-relay  (or from "
+                "https://github.com/Franzferdinan51/hermes-relay), then run "
+                "`hermes-relay init` once to create the local account.")
+            raise RuntimeError(_IMPORT_ERROR)
     home = os.environ.get("HERMES_RELAY_HOME") or \
         str(Path.home() / ".hermes-relay")
     try:
