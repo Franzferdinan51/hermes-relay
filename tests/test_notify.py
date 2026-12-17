@@ -93,6 +93,20 @@ def test_baseline_with_nothing_unread_is_silent(state_path):
     assert injector.calls == []
 
 
+def test_bodyless_inbox_rows_are_silent_at_baseline_and_on_arrival(state_path):
+    old = msg("old", body="")
+    old["body"] = None  # e.g. an unread row the client can no longer open
+    client = FakeClient([old])
+    injector = Injector()
+    n = make_notifier(client, injector, state_path)
+    assert n.poll_once() == 0
+
+    client.messages = [msg("new", body="new text"), msg("blank", body=" \n"), old]
+    assert n.poll_once() == 1
+    assert len(injector.calls) == 1
+    assert "new text" in injector.calls[0]
+
+
 def test_new_message_after_baseline_fires_once_with_content(state_path):
     client = FakeClient()
     injector = Injector()
@@ -252,7 +266,9 @@ def test_local_target_materializes_attachment_with_path(state_path,
     injector = Injector()
     n = make_notifier(client, injector, state_path)
     assert n.poll_once() == 0  # baseline (empty)
-    client.messages.append(msg_with_att())
+    attachment_only = msg_with_att()
+    attachment_only.update(body="", preview="📎 pic.png")
+    client.messages.append(attachment_only)
     assert n.poll_once() == 1
     text = injector.calls[-1]
     expected = str(_media_cache_path(client, ATT).resolve())

@@ -687,6 +687,10 @@ class RelayDaemon:
                 blob = json.loads(msg["wire_ct"])
             except Exception:
                 continue
+            if not isinstance(blob, dict) or not all(
+                    isinstance(blob.get(field), str) and blob[field]
+                    for field in ("kem_ct", "ct")):
+                continue
             # Attachments first, like the client's send path: the
             # envelope is attempted only once every blob is placed
             # (or the peer provably predates blob support — its text
@@ -717,7 +721,7 @@ class RelayDaemon:
             envelope = {
                 "v": PROTOCOL_VERSION, "type": "message",
                 "from": self.identity.sign_pub_b64, "to": msg["peer"],
-                "kem_ct": blob.get("kem_ct"), "ct": blob.get("ct"),
+                "kem_ct": blob["kem_ct"], "ct": blob["ct"],
             }
             status, body = send_first(targets, "/v1/message", envelope)
             if status == 200 and body and verify_receipt(

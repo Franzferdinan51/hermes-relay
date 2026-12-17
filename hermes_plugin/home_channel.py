@@ -115,4 +115,17 @@ def resolve_home_channel(platform: str) -> dict | None:
     platform = (platform or "").strip().lower()
     if not platform:
         return None
-    return _from_loaded_config(platform) or _from_saved_config(platform)
+    loaded = _from_loaded_config(platform)
+    if loaded and loaded.get("user_id"):
+        return loaded
+    saved = _from_saved_config(platform)
+    if loaded is None:
+        return saved
+    # Environment overrides can replace the loaded home with a chat ID
+    # and omit the user ID that gateway authorization needs. Recover
+    # that identity only for the same saved destination.
+    if saved and saved.get("user_id") \
+            and loaded["chat_id"] == saved["chat_id"] \
+            and loaded.get("thread_id") == saved.get("thread_id"):
+        return {**loaded, "user_id": saved["user_id"]}
+    return loaded

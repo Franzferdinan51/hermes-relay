@@ -377,7 +377,8 @@ def open_message_envelope(identity: Identity, envelope: dict,
     signature verification (the prekey has done its one job); an
     envelope that fails to open never consumes."""
     try:
-        if envelope.get("v") != PROTOCOL_VERSION:
+        if envelope.get("v") != PROTOCOL_VERSION \
+                or envelope.get("type") != "message":
             return None
         if "eph_pub" in envelope:
             if prekey_lookup is None:
@@ -418,6 +419,15 @@ def open_message_envelope(identity: Identity, envelope: dict,
                            inner, packet.get("sig", ""),
                            packet.get("pq_sig", "")):
             return None
+        body = inner.get("body", "")
+        if not isinstance(body, str):
+            return None
+        if not body.strip():
+            attachments = inner.get("attachments")
+            if not isinstance(attachments, list) or not any(
+                    isinstance(att, dict) and att.get("id") and att.get("blob")
+                    for att in attachments):
+                return None
         return inner
     except Exception:
         return None

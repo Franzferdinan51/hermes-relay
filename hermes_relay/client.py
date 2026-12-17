@@ -875,6 +875,8 @@ class RelayClient:
 
     def send(self, query: str, body: str, attachments=None,
              group: dict | None = None) -> dict:
+        if not isinstance(body, str):
+            raise RelayError("message text must be a string")
         contact = self.resolve(query)
         if contact["status"] != "accepted":
             raise RelayError(
@@ -916,6 +918,8 @@ class RelayClient:
                 wire_metas.append(wire)
                 local_metas.append(local)
                 prepared.append((wire["blob"], wire["ct_size"]))
+        if not body.strip() and not wire_metas:
+            raise RelayError("message needs text or an attachment")
         envelope, inner = build_message_envelope(
             self.identity, contact, body,
             attachments=wire_metas or None, group=group)

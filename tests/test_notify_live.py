@@ -13,7 +13,12 @@ import time
 import pytest
 
 from helpers import befriend, make_peers
+from hermes_plugin import _make_inject, home_channel
 from hermes_plugin.notify import InboxNotifier
+from hermes_relay.client import RelayError
+from hermes_relay.crypto import canonical_json
+from hermes_relay.daemon import RelayDaemon
+from hermes_relay.transport import send_first
 
 
 def _wait_for(fn, timeout=10.0, interval=0.1):
@@ -46,6 +51,105 @@ def peers(tmp_path):
 
 def _unread(client):
     return [m for m in client.inbox_view() if m["unread"]]
+
+
+@pytest.mark.parametrize(("kind", "payload"), [
+    ("message", {}),
+    ("message", {"body": " \t\n"}),
+    ("message", {"body": "", "attachments": [{}]}),
+    ("sync", {"body": "control data"}),
+])
+def test_peer_drops_empty_or_non_message_envelopes(peers, kind, payload):
+    alice, bob = peers
+    befriend(alice, bob)
+    sender, receiver = alice.client.identity, bob.client.identity
+    inner = {"id": "unrecognized-frame", "ts": time.time(), **payload}
+    packet = {"payload": inner, **sender.sign_dual(inner)}
+    envelope = {
+        "v": 1, "type": kind, "from": sender.sign_pub_b64,
+        "to": receiver.sign_pub_b64,
+        **sender.encrypt_for(receiver.public_card(), canonical_json(packet)),
+    }
+    assert send_first([f"127.0.0.1:{bob.port}"], "/v1/message", envelope) == (
+        202, {"status": "accepted"})
+    assert bob.client.inbox_view() == []
+
+
+def test_send_requires_text_or_an_attachment(peers):
+    alice, bob = peers
+    befriend(alice, bob)
+    with pytest.raises(RelayError, match="text or an attachment"):
+        alice.client.send("Bob", " \n ")
+    assert alice.client.history("Bob") == []
+    assert bob.client.inbox_view() == []
+
+
+def test_send_delivers_attachment_without_text(peers, tmp_path):
+    alice, bob = peers
+    befriend(alice, bob)
+    attachment = tmp_path / "note.txt"
+    attachment.write_bytes(b"attached text")
+    result = alice.client.send("Bob", "", attachments=[attachment])
+    assert result["status"] == "delivered"
+    message, = bob.client.inbox_view()
+    media, = message["attachments"]
+    _, _, data = bob.client.get_attachment(message["id"], media["id"])
+    assert data == b"attached text"
+
+
+def test_outbox_retry_skips_rows_missing_ciphertext(peers, monkeypatch):
+    alice, bob = peers
+    befriend(alice, bob)
+    alice.stop_daemon()
+    alice.client.store.add_message(
+        msg_id="incomplete", peer=bob.client.identity.sign_pub_b64,
+        direction="out", ts=time.time(), status="queued", wire_ct="{}")
+    daemon = RelayDaemon(alice.home, discovery=alice.dht)
+
+    def fail_on_send(addresses, path, payload):
+        pytest.fail(f"unexpected peer request to {path}")
+
+    monkeypatch.setattr("hermes_relay.daemon.send_first", fail_on_send)
+    try:
+        assert daemon.flush_outbox_once() == 0
+    finally:
+        daemon.store.close()
+
+
+def test_relay_send_notifies_telegram_home_with_saved_user(peers, monkeypatch):
+    alice, bob = peers
+    befriend(alice, bob)
+    bob.client.update_settings(notify_targets=[
+        {"type": "chat", "platform": "telegram"},
+    ])
+    monkeypatch.setattr(home_channel, "_from_loaded_config",
+                        lambda platform: {"chat_id": "4242"})
+    monkeypatch.setattr(home_channel, "_from_saved_config",
+                        lambda platform: {"chat_id": "4242", "user_id": "4242"})
+
+    class Gateway:
+        def __init__(self):
+            self.turns = []
+
+        def inject_message(self, text, *, origin):
+            if origin.get("user_id") != "4242":
+                return False
+            self.turns.append(text)
+            return True
+
+    gateway = Gateway()
+    notifier = InboxNotifier(
+        lambda: bob.client, _make_inject(gateway),
+        state_path=bob.home / "notify-state.json")
+    assert notifier.poll_once() == 0
+
+    sent = alice.client.send("Bob", "UI note")
+    assert sent["status"] == "delivered"
+    assert [row["body"] for row in _unread(bob.client)] == ["UI note"]
+    assert notifier.poll_once() == 1
+    assert len(gateway.turns) == 1
+    assert "UI note" in gateway.turns[0]
+    assert notifier.poll_once() == 0
 
 
 def test_live_notification_drill(peers, tmp_path):

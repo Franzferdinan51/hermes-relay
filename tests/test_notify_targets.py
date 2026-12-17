@@ -338,6 +338,19 @@ def test_resolver_loaded_config_path(monkeypatch):
         "chat_id": "555", "user_id": "u1"}
 
 
+@pytest.mark.parametrize("saved_home", [
+    {"chat_id": "777", "user_id": "u1"},
+    {"chat_id": "555", "thread_id": "42", "user_id": "u1"},
+])
+def test_resolver_keeps_user_id_scoped_to_the_saved_chat_and_thread(
+        monkeypatch, saved_home):
+    monkeypatch.setattr(home_channel, "_from_loaded_config",
+                        lambda platform: {"chat_id": "555"})
+    monkeypatch.setattr(home_channel, "_from_saved_config",
+                        lambda platform: saved_home)
+    assert home_channel.resolve_home_channel("telegram") == {"chat_id": "555"}
+
+
 def test_resolver_disk_fallback(monkeypatch):
     def _no_gateway():
         raise ImportError("no gateway here")

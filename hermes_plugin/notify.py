@@ -409,7 +409,12 @@ class InboxNotifier:
 
         targets = settings.get("notify_targets") or [{"type": "local"}]
         present_ids = {m["id"] for m in view}
-        unread = [m for m in view if m.get("unread")]
+        # Older stores can contain blank or unreadable rows. Keep them
+        # out of both the baseline count and individual notifications.
+        unread = [m for m in view if m.get("unread") and (
+            (m.get("body") or "").strip() or any(
+                isinstance(att, dict) and att.get("id")
+                for att in (m.get("attachments") or [])))]
         sent = 0
         self._blocked = set()
         try:

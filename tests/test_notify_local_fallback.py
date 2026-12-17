@@ -57,31 +57,18 @@ def test_keyless_accepted_needs_no_resolution():
     assert resolved == [], "keyless success must not touch the store"
 
 
-def test_working_key_is_cached():
-    host = FakeHost(live_keys={KEY_NEW})
-    inject = _inject_for(host, [KEY_NEW, KEY_OLD])
-    assert inject("one", LOCAL) is True
-    host.calls.clear()
-    assert inject("two", LOCAL) is True
-    # Second round: keyless (refused), then straight to the cached key.
-    assert host.calls == [(None, None), (KEY_NEW, None)]
-
-
-def test_stale_cached_key_reresolves_once():
-    host = FakeHost(live_keys={KEY_NEW})
-    candidates = [KEY_NEW, KEY_OLD]
+def test_newest_local_session_wins_even_if_a_previous_key_still_accepts():
+    host = FakeHost(live_keys={KEY_OLD})
+    candidates = [KEY_OLD]
     inject = _inject_for(host, candidates)
-    assert inject("one", LOCAL) is True  # caches KEY_NEW
-    # The cached session ends; a newer session is now the live one
-    # and the resolver's newest candidate.
-    host.live_keys = {KEY_OLD}
+    assert inject("one", LOCAL) is True
+    # The gateway can still accept scheduling for an old route even
+    # after a newer local session becomes the intended destination.
+    host.live_keys.add(KEY_NEW)
+    candidates.insert(0, KEY_NEW)
     host.calls.clear()
     assert inject("two", LOCAL) is True
-    assert host.calls == [(None, None), (KEY_NEW, None), (KEY_OLD, None)]
-    # And the replacement is cached for the next round.
-    host.calls.clear()
-    assert inject("three", LOCAL) is True
-    assert host.calls == [(None, None), (KEY_OLD, None)]
+    assert host.calls == [(None, None), (KEY_NEW, None)]
 
 
 def test_no_local_session_stays_silent():
