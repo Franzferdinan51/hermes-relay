@@ -1,8 +1,14 @@
 # Forward secrecy via one-time prekeys — design
 
 Status: design (2026-12-14); implementation steps 1–2 (crypto v2
-agreement + store tables) landed 2026-12-15. Steps 3–7 (protocol,
-daemon, client, integration tests, docs/vectors) remain. This is
+agreement + store tables) landed 2026-12-15, step 3 (protocol
+objects + v2 envelope path) 2026-12-16, step 4 (daemon
+`/v1/prekey-fetch` + SPK rotation / OPK refill) 2026-12-17 — with
+one deliberate deferral: daemon ingress for v2 envelopes lands
+with step 5, because consuming an OPK at ingress would leave the
+stored wire ciphertext unreadable by the client's v1-only read
+path (see ROADMAP). Steps 5–7 (client, integration tests,
+docs/vectors) remain. This is
 the design the ROADMAP's "Forward secrecy via one-time prekeys
 (PQXDH-style)" item asked for, written before implementation, per
 the project's design-first rule (the same way docs/GROUPS.md

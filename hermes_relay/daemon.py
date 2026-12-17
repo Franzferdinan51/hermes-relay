@@ -15,6 +15,11 @@ Endpoints (POST, JSON):
                          ticket header; accepted contacts only; the
                          receiver's size cap is enforced DURING the
                          stream and partial blobs are discarded.
+  /v1/prekey-fetch     — dual-signed; accepted contacts only. Returns our
+                         dual-signed prekey bundle (docs/PREKEYS.md):
+                         the current signed prekey plus up to 10 fresh
+                         one-time prekeys, each handed out exactly once.
+                         Everyone else gets the generic 202.
   GET /health          — {"ok": true, "v": 1}; reveals nothing else.
 
 A background thread flushes the local outbox (store-and-forward): queued
@@ -38,22 +43,23 @@ import os
 import socket
 import threading
 import time
+import uuid
 from collections import defaultdict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from . import PROTOCOL_VERSION
 from .blobs import BlobStore, BlobTooLarge, ct_cap_for
-from .crypto import b64d
+from .crypto import b64d, generate_prekey_pair
 from .discovery import (NullDiscovery, build_endpoint_record,
                         default_backend, resolve_card)
 from .identity import DBFILE, load_identity_at, load_keyfile_at
 from .protocol import (build_blob_ticket, build_contact_accept,
-                       build_contact_request, build_receipt,
-                       card_addresses, delivery_addresses,
+                       build_contact_request, build_prekey_bundle,
+                       build_receipt, card_addresses, delivery_addresses,
                        open_message_envelope, verify_blob_ticket,
                        verify_contact_accept, verify_contact_request,
-                       verify_receipt)
+                       verify_prekey_fetch, verify_receipt)
 from .store import Store
 from .transport import deliver_blob, send_first
 
@@ -61,11 +67,21 @@ GENERIC_OK = {"status": "accepted"}       # deliberately uninformative
 # Per-source-IP rate limits (per minute), checked BEFORE any signature
 # verification so unauthenticated callers can't force expensive crypto.
 RATE_LIMITS = {"contact-request": 10, "contact-accept": 10, "message": 120,
-               "blob": 30, "blob-check": 60}
+               "blob": 30, "blob-check": 60, "prekey-fetch": 30}
 RATE_WINDOW = 60.0
 RATE_STATE_CAP = 4096                      # bound limiter memory
 MAX_PENDING_REQUESTS = 200
 FLUSH_INTERVAL = 20.0
+# Prekey maintenance (docs/PREKEYS.md): SPK lifetime 30 days with a
+# 7-day post-rotation grace window for in-flight envelopes; OPK pool
+# of 100, handed out in batches of 10, issued OPKs expire 30 days
+# after issuance. Maintenance runs in the flush loop, throttled.
+PREKEY_SPK_LIFETIME_SECS = 30 * 86400
+PREKEY_SPK_GRACE_SECS = 7 * 86400
+PREKEY_OPK_POOL = 100
+PREKEY_OPK_BATCH = 10
+PREKEY_OPK_LIFETIME_SECS = 30 * 86400
+PREKEY_MAINT_INTERVAL_SECS = 3600
 # Unreferenced blobs (pushed, but no delivered envelope ever named
 # them) are collected once they're this old. Referenced blobs — and
 # blobs still plausibly in flight to a slow peer — are never touched.
@@ -127,6 +143,7 @@ class RelayDaemon:
         self._blob_ct_cap = ct_cap_for(self.max_attachment_bytes)
         self.blobs = BlobStore(self.home)
         self._last_gc = 0.0
+        self._last_prekey_maint = 0.0
         self.flush_interval = flush_interval if flush_interval is not None \
             else float(keyfile.get("flush_interval_secs", FLUSH_INTERVAL))
         # Add-by-ID discovery: publish our endpoint record to the DHT
@@ -310,6 +327,153 @@ class RelayDaemon:
             self.store.reference_blob(blob_id, inner["id"], peer=sender)
 
     # ------------------------------------------------------------------
+    # prekeys — forward secrecy (docs/PREKEYS.md, step 4)
+    #
+    # Private halves are generated here and stored ONLY through
+    # Store.add_own_prekey, which wraps them under the keyfile's
+    # local_key before any SQL runs: the keyfile itself never gains
+    # prekey material, so a stolen keyfile alone (or a stolen DB
+    # alone) decrypts no v2 envelope, and a consumed OPK's row is
+    # hard-deleted by the receive path. An OPK is handed out exactly
+    # once: marking it issued is the atomic fresh→issued transition,
+    # and only OPKs that transitioned are put in a bundle.
+    # ------------------------------------------------------------------
+    def _local_secret_box(self):
+        if not self._local_key:
+            return None
+        try:
+            import nacl.secret
+            return nacl.secret.SecretBox(b64d(self._local_key))
+        except Exception:
+            return None
+
+    def _add_generated_prekey(self, box, kind: str,
+                              expires_at=None) -> str:
+        pair = generate_prekey_pair()
+        prekey_id = f"{kind}-{uuid.uuid4().hex}"
+        self.store.add_own_prekey(
+            box=box, prekey_id=prekey_id, kind=kind,
+            x_pub=pair.x_pub_b64, x_secret=pair.x_secret,
+            pq_pub=pair.pq_pub_b64, pq_secret=pair.pq_sk,
+            expires_at=expires_at)
+        return prekey_id
+
+    def ensure_prekeys(self, now: float | None = None) -> bool:
+        """Guarantee a live SPK and a full OPK pool exist. Rotates
+        the SPK when its lifetime has run out (the old SPK's row
+        stays for its grace window — see maintain_prekeys)."""
+        box = self._local_secret_box()
+        if box is None:
+            return False
+        now = time.time() if now is None else now
+        spk = self.store.current_own_spk()
+        spk_expiry = None
+        if spk is not None:
+            spk_expiry = spk.get("expires_at")
+            if spk_expiry is None:
+                spk_expiry = spk["created_at"] + PREKEY_SPK_LIFETIME_SECS
+        if spk is None or spk_expiry <= now:
+            self._add_generated_prekey(
+                box, "spk", expires_at=now + PREKEY_SPK_LIFETIME_SECS)
+        missing = PREKEY_OPK_POOL - self.store.count_own_prekeys(kind="opk")
+        for _ in range(max(0, missing)):
+            self._add_generated_prekey(box, "opk")
+        return True
+
+    def maintain_prekeys(self, now: float | None = None,
+                         force: bool = False) -> bool:
+        """Rotation/refill housekeeping, run from the flush loop
+        (throttled to hourly) and directly callable in tests.
+        Expired issued OPKs and SPKs past their grace window are
+        HARD-deleted — the bytes stop existing, which is the point;
+        the current SPK is never deleted."""
+        now = time.time() if now is None else now
+        if not force and now - self._last_prekey_maint \
+                < PREKEY_MAINT_INTERVAL_SECS:
+            return False
+        self._last_prekey_maint = now
+        if self._local_secret_box() is None:
+            return False
+        # Cleanup BEFORE refill: ensure_prekeys counts the pool as
+        # it stands, so deleting expired rows after it would leave
+        # the pool short until the next maintenance cycle.
+        current = self.store.current_own_spk()
+        for row in self.store.list_own_prekeys(kind="spk"):
+            if current and row["id"] == current["id"]:
+                continue
+            expiry = row.get("expires_at")
+            if expiry is None:
+                expiry = row["created_at"] + PREKEY_SPK_LIFETIME_SECS
+            if now > expiry + PREKEY_SPK_GRACE_SECS:
+                self.store.delete_own_prekey(row["id"])
+        for row in self.store.list_own_prekeys(kind="opk"):
+            if row.get("expires_at") is not None \
+                    and row["expires_at"] <= now:
+                self.store.delete_own_prekey(row["id"])
+        return self.ensure_prekeys(now=now)
+
+    def build_own_prekey_bundle(self, now: float | None = None):
+        """Our dual-signed bundle: current SPK + up to
+        PREKEY_OPK_BATCH fresh OPKs, each marked issued (30-day
+        expiry) as it is handed out — an OPK that fails the atomic
+        fresh→issued transition is never advertised."""
+        now = time.time() if now is None else now
+        if not self.ensure_prekeys(now=now):
+            return None
+        spk = self.store.current_own_spk()
+        if spk is None:
+            return None
+        opks = []
+        for row in self.store.list_own_prekeys(kind="opk", state="fresh"):
+            if len(opks) >= PREKEY_OPK_BATCH:
+                break
+            if self.store.mark_own_prekey_issued(
+                    row["id"],
+                    expires_at=now + PREKEY_OPK_LIFETIME_SECS):
+                opks.append({"id": row["id"], "x_pub": row["x_pub"],
+                             "pq_pub": row["pq_pub"]})
+        return build_prekey_bundle(
+            self.identity,
+            {"id": spk["id"], "x_pub": spk["x_pub"],
+             "pq_pub": spk["pq_pub"], "expires": spk.get("expires_at")},
+            opks)
+
+    def handle_prekey_fetch(self, obj: dict, source_ip: str = ""):
+        """POST /v1/prekey-fetch. Rate limit BEFORE any signature
+        work; then blocked / unknown / not-accepted / key-mismatch /
+        bad-signature all get the same generic 202 as every other
+        peer endpoint — a stranger learns nothing, not even whether
+        prekeys exist here. Only an accepted contact whose embedded
+        card matches the keys pinned for them gets a bundle."""
+        if not self._rate_ok(source_ip, "prekey-fetch"):
+            return 202, GENERIC_OK
+        card = obj.get("from") or {}
+        sign_pub = card.get("sign_pub", "")
+        if not sign_pub or self.store.is_blocked(sign_pub):
+            return 202, GENERIC_OK
+        contact = self.store.get_contact(sign_pub)
+        if not contact or contact["status"] != "accepted":
+            return 202, GENERIC_OK
+        # The fetch's card must be the contact we pinned: a validly
+        # self-signed fetch carrying DIFFERENT keys than the ones
+        # this contact was accepted with is not that contact.
+        if card.get("box_pub") != contact["box_pub"] \
+                or card.get("mlkem_pub") != contact.get("mlkem_pub", "") \
+                or card.get("mldsa_pub") != contact.get("mldsa_pub", ""):
+            return 202, GENERIC_OK
+        if obj.get("type") != "prekey_fetch" \
+                or not verify_prekey_fetch(obj):
+            return 202, GENERIC_OK
+        bundle = self.build_own_prekey_bundle()
+        if bundle is None:
+            return 202, GENERIC_OK
+        # A dual-signed fetch from the peer's own keys is exactly the
+        # provenance the capability pin requires (docs/PREKEYS.md):
+        # this contact announced prekey support itself.
+        self.store.set_prekey_capable(sign_pub)
+        return 200, {"bundle": bundle}
+
+    # ------------------------------------------------------------------
     # attachment blobs (§5.5) — authorized by a dual-signed ticket,
     # streamed, content-addressed. Every failure is the same generic
     # 202 as the other peer endpoints: an unauthorized pusher learns
@@ -480,6 +644,10 @@ class RelayDaemon:
 
     def flush_outbox_once(self) -> int:
         self._gc_blobs()
+        try:
+            self.maintain_prekeys()
+        except Exception:
+            pass  # prekey housekeeping must never stall delivery
         self._flush_pending_lookups()
         # Pending contact-accept notifications first (fire-and-forget: the
         # accept endpoint always answers 202, so any response = delivered).
@@ -758,6 +926,9 @@ class RelayDaemon:
                         obj, self.client_address[0])
                 elif self.path == "/v1/blob-check":
                     status, body = daemon.handle_blob_check(
+                        obj, self.client_address[0])
+                elif self.path == "/v1/prekey-fetch":
+                    status, body = daemon.handle_prekey_fetch(
                         obj, self.client_address[0])
                 elif self.path == "/v1/message":
                     status, body = daemon.handle_message(

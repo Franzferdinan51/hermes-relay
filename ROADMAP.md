@@ -256,8 +256,31 @@ first so the history is visible.
         fetch `ts` bypassed the freshness window, and duplicate OPK
         key material under different ids was accepted (ids AND key
         pairs must now be unique, OPK keys distinct from the SPK).
-  - [ ] daemon.py: `/v1/prekey-fetch` + rotation/refill
+  - [x] daemon.py: `/v1/prekey-fetch` + rotation/refill —
+        shipped 2026-12-17 (nightly run): rate-limited before any
+        signature work, served only to accepted unblocked contacts
+        whose signed fetch card matches their pinned keys (everyone
+        else gets the generic 202); bundle carries the current SPK
+        + up to 10 fresh OPKs, each handed out exactly once via the
+        atomic fresh→issued transition (30-day issued expiry); a
+        valid fetch pins the fetcher prekey-capable. Flush-loop
+        maintenance (hourly) rotates the SPK at its 30-day lifetime,
+        hard-deletes the old SPK after its 7-day grace and expired
+        issued OPKs, and refills the OPK pool to 100. Tests prove
+        the generic-202 discipline (unknown / blocked / tampered /
+        stripped / key-swapped / rate-limited), disjoint OPK
+        batches, rotation + grace deletion, and that prekey secrets
+        are never plaintext in the DB or present in the keyfile.
+        NOTE: daemon *ingress* for v2 envelopes (handle_message
+        passing a prekey_lookup into open_message_envelope) is NOT
+        wired yet, deliberately: the OPK is hard-deleted the moment
+        the daemon opens an envelope, but the client's read path
+        (`_open_in`) re-decrypts the stored wire_ct with v1 keys
+        only — wiring ingress before the read path would consume
+        OPKs and leave messages unreadable. It lands with step 5/6
+        below, where the v2 incoming-storage story is decided.
   - [ ] client.py: capability pinning + send-path mode selection
+        (+ the v2 read path / incoming-storage decision above)
   - [ ] integration tests incl. stolen-keyfile simulation
   - [ ] PROTOCOL.md §3.1/§5.6/§8/§11 + v2 test vector
 - **What:** contacts exchange batches of signed one-time prekeys
