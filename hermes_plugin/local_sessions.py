@@ -34,6 +34,22 @@ prefix — most recently updated first. A stored key is only a
 *hint*: the host still decides liveness at dispatch, and a refused
 key just moves the caller to the next candidate.
 
+**Stale hints are worse than no hint.** The host answers a keyed
+``inject_message`` with True once the turn is *scheduled*; whether
+it was ever routed is only visible in the gateway's log. A routing
+entry left behind by a long-dead session can schedule-accept and
+then silently never route (found live 2026-12-18: a desktop
+session last updated 104 days earlier accepted a notification the
+watcher then recorded as delivered — the message never surfaced
+anywhere and was never retried). Candidates whose newest routing
+entry is more than ``_MAX_CANDIDATE_AGE_SECS`` older than the
+store's newest local entry are therefore dropped: with the poison
+gone, a dead session refuses honestly, the watcher marks nothing,
+and the notification retries on a later poll instead of burning.
+The reference point is the store's own newest entry, not the wall
+clock, so a gateway that has been idle for months still resolves
+its most recent session.
+
 Everything here is read-only and best-effort: no Hermes import is
 required, any failure (no store, locked DB, malformed rows) yields
 an empty or partial list, and this module never raises into the
@@ -45,9 +61,37 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+from datetime import datetime
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+# A local routing entry this much older than the store's newest
+# local entry is treated as a leftover of a dead session, not a
+# candidate (see the module docstring's schedule-accept hazard).
+_MAX_CANDIDATE_AGE_SECS = 7 * 24 * 3600
+
+
+def _epoch(value) -> float | None:
+    """Best-effort epoch seconds for a stored ``updated_at``:
+    epoch numbers (state.db REAL) and ISO-8601 text (sessions.json)
+    both occur; anything else reads as None (unknown — the caller
+    keeps such candidates, the host's own checks still apply)."""
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            return float(text)
+        except ValueError:
+            pass
+        try:
+            return datetime.fromisoformat(text).timestamp()
+        except ValueError:
+            return None
+    return None
 
 
 def _profile_rules(profile: str | None):
@@ -82,9 +126,10 @@ def _matches(session_key: str, origin: dict, prefixes, profiles) -> bool:
     return origin_profile in profiles
 
 
-def _from_state_db(home: Path, prefixes, profiles) -> list[str]:
-    """Newest-first local session keys from the gateway_routing
-    table — the primary copy of the routing index."""
+def _from_state_db(home: Path, prefixes, profiles) -> list:
+    """Newest-first (key, updated_epoch) pairs from the
+    gateway_routing table — the primary copy of the routing
+    index."""
     db_path = home / "state.db"
     if not db_path.is_file():
         return []
@@ -93,7 +138,8 @@ def _from_state_db(home: Path, prefixes, profiles) -> list[str]:
             f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
         try:
             rows = conn.execute(
-                "SELECT session_key, entry_json FROM gateway_routing"
+                "SELECT session_key, entry_json, updated_at"
+                " FROM gateway_routing"
                 " ORDER BY updated_at DESC").fetchall()
         finally:
             conn.close()
@@ -101,8 +147,8 @@ def _from_state_db(home: Path, prefixes, profiles) -> list[str]:
         logger.debug("relay notify: gateway_routing read failed: %s",
                      exc)
         return []
-    keys: list[str] = []
-    for session_key, entry_json in rows:
+    pairs: list = []
+    for session_key, entry_json, updated_at in rows:
         try:
             entry = json.loads(entry_json)
         except (TypeError, ValueError):
@@ -112,13 +158,14 @@ def _from_state_db(home: Path, prefixes, profiles) -> list[str]:
         key = entry.get("session_key") or session_key
         if isinstance(key, str) and _matches(
                 key, entry.get("origin") or {}, prefixes, profiles):
-            keys.append(key)
-    return keys
+            pairs.append((key, _epoch(updated_at)))
+    return pairs
 
 
-def _from_sessions_json(home: Path, prefixes, profiles) -> list[str]:
-    """Newest-first local session keys from the legacy JSON mirror
-    of the routing index (used when the DB has nothing for us)."""
+def _from_sessions_json(home: Path, prefixes, profiles) -> list:
+    """Newest-first (key, updated_epoch) pairs from the legacy
+    JSON mirror of the routing index (used when the DB has
+    nothing for us)."""
     path = home / "sessions" / "sessions.json"
     try:
         data = json.loads(path.read_text())
@@ -126,37 +173,52 @@ def _from_sessions_json(home: Path, prefixes, profiles) -> list[str]:
         return []
     if not isinstance(data, dict):
         return []
-    rows = []
+    pairs = []
     for key, entry in data.items():
         if not isinstance(entry, dict):
             continue
         origin = entry.get("origin") or {}
         if _matches(str(key), origin, prefixes, profiles):
-            rows.append((str(entry.get("updated_at") or ""), str(key)))
-    rows.sort(key=lambda row: row[0], reverse=True)
-    return [key for _, key in rows]
+            pairs.append((str(key), _epoch(entry.get("updated_at"))))
+    pairs.sort(key=lambda pair: (
+        pair[1] is not None, pair[1] or 0.0), reverse=True)
+    return pairs
 
 
 def local_session_candidates(home, profile: str | None = None) -> list[str]:
     """This profile's local session keys, most recently active
     first, read from the gateway's own session store under *home*
     (the plugin profile's Hermes home). Empty when there is no
-    store or no local session — the caller stays silent then."""
+    store or no local session — the caller stays silent then.
+
+    Entries far older than the store's newest local entry are
+    dropped (see ``_MAX_CANDIDATE_AGE_SECS``): they belong to
+    sessions long gone, and the host can schedule-accept an
+    injection for one of them without ever routing it."""
     try:
         home = Path(home)
     except Exception:
         return []
     prefixes, profiles = _profile_rules(profile)
-    keys = _from_state_db(home, prefixes, profiles)
-    if not keys:
-        keys = _from_sessions_json(home, prefixes, profiles)
-    seen: set[str] = set()
-    out: list[str] = []
-    for key in keys:
-        if key not in seen:
-            seen.add(key)
-            out.append(key)
-    return out
+    pairs = _from_state_db(home, prefixes, profiles)
+    if not pairs:
+        pairs = _from_sessions_json(home, prefixes, profiles)
+    newest: dict[str, float | None] = {}
+    order: list[str] = []
+    for key, ts in pairs:
+        if key not in newest:
+            newest[key] = ts
+            order.append(key)
+        elif ts is not None and (newest[key] is None
+                                 or ts > newest[key]):
+            newest[key] = ts
+    known = [ts for ts in newest.values() if ts is not None]
+    if not known:
+        return order
+    reference = max(known)
+    cutoff = reference - _MAX_CANDIDATE_AGE_SECS
+    return [key for key in order
+            if newest[key] is None or newest[key] >= cutoff]
 
 
 def _profile_match(session_key: str, origin: dict, prefixes,

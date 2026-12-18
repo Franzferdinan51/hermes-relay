@@ -176,3 +176,37 @@ def test_chat_session_exists_json_fallback(tmp_path):
 def test_chat_session_exists_no_store(tmp_path):
     assert chat_session_exists(tmp_path, "default", "telegram",
                                "1") is False
+
+
+STALE_KEY = "agent:main:local:dm:20200101_000000_000000"
+
+
+def test_db_stale_entry_dropped(tmp_path):
+    """A routing entry ~104 days older than the store's newest
+    local entry is a dead session's leftover: the host can
+    schedule-accept an injection for it and never route it, so it
+    must not be a candidate. A 6-day-old entry still is."""
+    fresh = 1_700_000_000.0
+    _write_db(tmp_path, [
+        (DESKTOP_KEY, _entry(DESKTOP_KEY,
+                             chat_id="20260822_145112_2fdc33"), fresh),
+        (STALE_KEY, _entry(STALE_KEY,
+                           chat_id="20200101_000000_000000"),
+         fresh - 104 * 24 * 3600),
+        (CLI_KEY, _entry(CLI_KEY, chat_id="local-aaaa"),
+         fresh - 6 * 24 * 3600),
+    ])
+    assert local_session_candidates(tmp_path, "default") == [
+        DESKTOP_KEY, CLI_KEY]
+
+
+def test_json_stale_entry_dropped(tmp_path):
+    _write_json(tmp_path, {
+        DESKTOP_KEY: {**_entry(DESKTOP_KEY,
+                                chat_id="20260822_145112_2fdc33"),
+                      "updated_at": "2026-12-12T13:19:41"},
+        STALE_KEY: {**_entry(STALE_KEY,
+                              chat_id="20200101_000000_000000"),
+                    "updated_at": "2026-08-30T10:17:53"},
+    })
+    assert local_session_candidates(tmp_path, "default") == [DESKTOP_KEY]
