@@ -1,12 +1,27 @@
 # Dependency declaration for the hermes-relay Hermes plugin.
 # Lives next to plugin.yaml (the plugin root), where Hermes' PM reads it.
-# Hermes rebuilds its Python environment on update from the *declared* union
-# of core + extras + enabled plugins; hand-installed packages are not carried
-# over. Declaring pqcrypto + PyNaCl (the runtime deps of the hermes-relay
-# core package) plus hermes-relay itself (editable, via [tool.uv.sources]
-# below) keeps the core distribution and its deps in every rebuild.
-# No [build-system] on purpose: PM treats this as a metadata-only (virtual)
-# member and installs the dependencies, not the plugin as a package.
+# Hermes rebuilds its Python environment on update from the *declared*
+# union of core + extras + enabled plugins; hand-installed packages are
+# not carried over. Declaring pqcrypto + PyNaCl (the runtime deps of the
+# hermes-relay core package) keeps them in every rebuild.
+#
+# The hermes-relay CORE package itself is deliberately NOT declared
+# here. It used to be pinned as `hermes-relay==0.2.0` with a
+# [tool.uv.sources] editable path hard-coded to one machine's checkout
+# ("/Users/duckets/hermes-relay-src"). On any other machine that
+# absolute path cannot resolve, uv resolution of this member fails,
+# and PM drops the WHOLE member from the env union -- including
+# pqcrypto, which only this plugin declares (PyNaCl survives via
+# Hermes core). That is exactly what happened on Windows on
+# 2026-12-17: the rebuilt env had PyNaCl but no pqcrypto, so
+# hermes_relay.pq.BACKEND was None in the serving env and every
+# incoming Relay message rendered as a silent empty bubble.
+# The core package is carried instead by the src-checkout import
+# fallback in tools.py / dashboard/plugin_api.py (~/hermes-relay-src
+# or $HERMES_RELAY_SRC), which works identically on macOS + Windows.
+# No [build-system] on purpose: PM treats this as a metadata-only
+# (virtual) member and installs the dependencies, not the plugin as
+# a package.
 [project]
 name = "hermes-relay-plugin"
 version = "0.2.0"
@@ -15,8 +30,4 @@ requires-python = ">=3.10"
 dependencies = [
     "pqcrypto>=1.0,<2.0",
     "PyNaCl>=1.5.0,<2.0",
-    "hermes-relay==0.2.0",
 ]
-
-[tool.uv.sources]
-hermes-relay = { path = "/Users/duckets/hermes-relay-src", editable = true }

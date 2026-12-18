@@ -2501,7 +2501,8 @@ function RelayStatusChip() {
           setSnap({
             unread: (data.account && data.account.unread) || 0,
             health: (data.daemon && data.daemon.health) || 'unknown',
-            requests: (data.requests || []).length
+            requests: (data.requests || []).length,
+            pq: (data.account && data.account.pq_backend) || null
           })
         }
       } catch (e) { /* backend down: leave the chip muted */ }
@@ -2511,18 +2512,25 @@ function RelayStatusChip() {
     return () => { alive = false; clearInterval(t) }
   }, [])
   const ok = snap && snap.health === 'ok'
+  const pqMissing = snap && !snap.pq
   return jsxs('button', {
     type: 'button',
     title: snap
-      ? `Hermes Relay — daemon ${snap.health}${snap.unread ? `, ${snap.unread} unread` : ''}${snap.requests ? `, ${snap.requests} request(s)` : ''}`
+      ? `Hermes Relay — daemon ${snap.health}${snap.unread ? `, ${snap.unread} unread` : ''}${snap.requests ? `, ${snap.requests} request(s)` : ''}${pqMissing ? ' — WARNING: no post-quantum backend in the serving Python env (messages cannot be decrypted)' : ''}`
       : 'Hermes Relay',
     onClick: () => host.navigate(PATH),
     className: 'inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[0.6875rem] text-(--ui-text-tertiary) transition hover:bg-(--chrome-action-hover) hover:text-(--ui-text-primary)',
     children: [
       jsx('span', {
-        className: cn('size-1.5 rounded-full', !snap ? 'bg-(--ui-text-quaternary)' : ok ? 'bg-emerald-500' : 'bg-amber-500')
+        className: cn('size-1.5 rounded-full', !snap ? 'bg-(--ui-text-quaternary)' : pqMissing ? 'bg-red-500' : ok ? 'bg-emerald-500' : 'bg-amber-500')
       }),
       jsx('span', { children: 'Relay' }),
+      pqMissing
+        ? jsx('span', {
+            className: 'font-semibold text-red-500',
+            children: 'no PQ backend'
+          })
+        : null,
       snap && snap.unread
         ? jsx('span', {
             className: 'rounded-full bg-primary px-1.5 py-px text-[10px] font-semibold leading-none text-primary-foreground',

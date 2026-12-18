@@ -58,11 +58,33 @@ def _client():
     if _CLIENT is None:
         try:
             from hermes_relay.client import RelayClient
-        except ImportError as exc:
-            raise HTTPException(
-                status_code=503,
-                detail="hermes-relay is not installed in the Hermes "
-                       "Python environment: pip install hermes-relay") from exc
+        except ImportError:
+            # Same src-checkout fallback as tools.py: the core package
+            # is not in the PM env manifest, so an env rebuild can drop
+            # it while the ~/hermes-relay-src checkout survives. Retry
+            # once with the checkout on sys.path before giving up.
+            import sys
+            candidates = []
+            env_src = os.environ.get("HERMES_RELAY_SRC")
+            if env_src:
+                candidates.append(Path(env_src))
+            candidates.append(Path.home() / "hermes-relay-src")
+            RelayClient = None
+            for src in candidates:
+                if not (src / "hermes_relay" / "client.py").is_file():
+                    continue
+                if str(src) not in sys.path:
+                    sys.path.insert(0, str(src))
+                try:
+                    from hermes_relay.client import RelayClient
+                    break
+                except ImportError:
+                    RelayClient = None
+            if RelayClient is None:
+                raise HTTPException(
+                    status_code=503,
+                    detail="hermes-relay is not installed in the Hermes "
+                           "Python environment: pip install hermes-relay")
         home = os.environ.get("HERMES_RELAY_HOME") or \
             str(Path.home() / ".hermes-relay")
         try:

@@ -8,6 +8,7 @@ All cryptography, contact state, and delivery logic lives here and in
 from __future__ import annotations
 
 import json
+import logging
 import mimetypes
 import shutil
 import time
@@ -33,8 +34,20 @@ from .store import Store
 from .transport import deliver_blob, send_first
 
 
+log = logging.getLogger(__name__)
+
+
 class RelayError(Exception):
     pass
+
+
+# Body shown for an incoming message whose inner payload cannot be
+# decrypted/opened locally (e.g. the serving Python env is missing
+# the post-quantum backend, so identity.decrypt_from raises). The
+# read path must NEVER render this as a silently empty bubble —
+# that hid the Dec 15–18 2026 Windows outage for three days.
+# Wording mirrors hermes_relay/webui.py.
+UNDECRYPTABLE_BODY = "(undecryptable message)"
 
 
 # Attachment caps (docs/PROTOCOL.md §5.5). Defaults are generous —
@@ -767,7 +780,13 @@ class RelayClient:
             raw = self.identity.decrypt_from(msg["peer_box"], blob)
             packet = json.loads(raw)
             return packet["payload"]
-        except Exception:
+        except Exception as exc:
+            # Never swallow this silently: a missing PQ backend in the
+            # serving env makes EVERY incoming message fail here, and a
+            # silent None reads as an empty bubble in every UI.
+            log.warning(
+                "relay: could not decrypt incoming message %s (%s: %s)",
+                msg.get("id"), type(exc).__name__, exc)
             return None
 
     # -- attachments ---------------------------------------------------
@@ -1526,6 +1545,10 @@ class RelayClient:
         if msg["direction"] == "in":
             inner = self._open_in(msg)
             body = inner.get("body") if inner else None
+            if body is None and msg.get("wire_ct"):
+                # A stored encrypted message we cannot open: surface a
+                # visible placeholder instead of an empty bubble.
+                body = UNDECRYPTABLE_BODY
             name = (contact or {}).get("label") or (contact or {}).get("name") \
                 or msg["peer"][:12]
         else:
