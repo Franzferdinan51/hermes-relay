@@ -569,6 +569,16 @@ class Store:
         self.conn.execute("DELETE FROM peer_prekeys WHERE peer=?", (peer,))
         self.conn.commit()
 
+    def list_peer_prekeys(self, peer: str):
+        """Every stored bundle row for *peer* (the SPK-only row plus
+        one row per OPK, used and unused alike). The client's stale-
+        envelope check (docs/PREKEYS.md step 5) needs the full set of
+        OPK ids we hold a view of — spent ones included — to tell a
+        bundle refresh apart from the bundle we already have."""
+        return [dict(r) for r in self.conn.execute(
+            "SELECT * FROM peer_prekeys WHERE peer=? ORDER BY id",
+            (peer,))]
+
     # ------------------------------------------------------------------
     # pending-in requests
     # ------------------------------------------------------------------
@@ -901,6 +911,23 @@ class Store:
             "SELECT * FROM messages WHERE direction='out' AND status='queued'"
             " ORDER BY ts")
         return [dict(r) for r in rows]
+
+    def set_message_wire(self, msg_id: str, wire_json) -> bool:
+        """Replace a queued outgoing message's stored wire blob.
+
+        The deferred-delivery path (client.deliver_prekey_queued)
+        builds the real envelope for a message that was stored with
+        wire_ct=None (prekey-capable contact, no bundle held at send
+        time) — or rebuilds a stale v2 envelope after a bundle
+        refresh — and the identical-envelope resend discipline means
+        the flush loop must resend THIS envelope, so it replaces the
+        stored blob in place. Status is untouched: the message stays
+        queued until a verified receipt flips it."""
+        cur = self.conn.execute(
+            "UPDATE messages SET wire_ct=? WHERE id=? AND direction='out'",
+            (wire_json, msg_id))
+        self.conn.commit()
+        return cur.rowcount > 0
 
     def set_out_status(self, msg_id: str, status: str, receipt_sig=None):
         self.conn.execute(

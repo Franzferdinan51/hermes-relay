@@ -26,8 +26,9 @@ from .identity import (DBFILE, KEYFILE, addresses_of, data_home,
                        update_keyfile_at)
 from .protocol import (build_blob_ticket, build_contact_accept,
                        build_contact_request, build_message_envelope,
-                       card_addresses, delivery_addresses, make_invite,
-                       parse_invite, verify_receipt)
+                       build_prekey_fetch, card_addresses,
+                       delivery_addresses, make_invite, parse_invite,
+                       verify_prekey_bundle, verify_receipt)
 from .store import Store
 from .transport import deliver_blob, send_first
 
@@ -745,6 +746,20 @@ class RelayClient:
         """Decrypt a received message's inner payload (body +
         attachment manifest). The daemon already dual-verified the
         payload at ingress; this is the local read path."""
+        # v2 incoming rows (docs/PREKEYS.md step 5): the daemon opened
+        # the envelope at ingress — consuming the OPK in the process —
+        # and stored the verified inner payload re-encrypted under the
+        # local data key in local_ct, because the wire ciphertext can
+        # never be opened again once its OPK is gone. Prefer that
+        # copy; ANY failure falls through to the v1 wire path below
+        # (v1 rows have local_ct NULL, so they are unaffected).
+        if msg.get("direction") == "in" and msg.get("local_ct"):
+            try:
+                packet = json.loads(self._decrypt_local(msg["local_ct"]))
+                if isinstance(packet, dict) and "body" in packet:
+                    return packet
+            except Exception:
+                pass
         if not msg.get("wire_ct") or not msg.get("peer_box"):
             return None
         try:
@@ -873,6 +888,233 @@ class RelayClient:
             except OSError:
                 pass
 
+    # ------------------------------------------------------------------
+    # prekeys — forward secrecy (docs/PREKEYS.md, step 5)
+    # ------------------------------------------------------------------
+    def fetch_prekeys(self, contact_or_query) -> dict:
+        """Fetch a contact's dual-signed prekey bundle and store it.
+
+        Best-effort by contract: transport failures and unverifiable
+        bundles report {"fetched": False} and change NO state — in
+        particular a bundle that fails verification entire (either
+        signature half, wrong sender, stale) is discarded whole and
+        never pins the contact capable (the pin is one-way, so a bad
+        bundle must not be able to set it). Only contact-resolution
+        errors raise, as everywhere else in this client."""
+        if isinstance(contact_or_query, dict) \
+                and contact_or_query.get("sign_pub"):
+            contact = self.store.get_contact(
+                contact_or_query["sign_pub"]) or contact_or_query
+        else:
+            contact = self.resolve(contact_or_query)
+        if contact.get("status") != "accepted":
+            raise RelayError(
+                f"{contact.get('display')} is not an accepted contact "
+                f"yet (status: {contact.get('status')})")
+        fetch = build_prekey_fetch(self.identity, self.my_addresses)
+        try:
+            code, resp = send_first(delivery_addresses(contact),
+                                    "/v1/prekey-fetch", fetch)
+        except Exception:
+            return {"fetched": False, "opks": 0, "spk_id": None}
+        bundle = resp.get("bundle") if isinstance(resp, dict) else None
+        if code != 200 or not isinstance(bundle, dict):
+            return {"fetched": False, "opks": 0, "spk_id": None}
+        # Discard entire on any verification failure: partially
+        # applying a bundle would let a tampered SPK or OPK set ride
+        # on the good half's signatures.
+        if not verify_prekey_bundle(bundle, contact):
+            return {"fetched": False, "opks": 0, "spk_id": None}
+        spk = bundle["spk"]
+        opks = [{"id": o["id"], "x_pub": o["x_pub"],
+                 "pq_pub": o["pq_pub"]} for o in bundle.get("opks") or []]
+        self.store.save_peer_prekeys(
+            contact["sign_pub"], spk_id=spk["id"],
+            spk_x_pub=spk["x_pub"], spk_pq_pub=spk["pq_pub"],
+            spk_expires_at=spk.get("expires"), opks=opks)
+        # The bundle is the peer's own dual-signed announcement —
+        # exactly the provenance the one-way capability pin requires.
+        self.store.set_prekey_capable(contact["sign_pub"])
+        return {"fetched": True, "opks": len(opks), "spk_id": spk["id"]}
+
+    def _prekey_view(self, contact: dict, spk: dict):
+        """Build the prekey view for one v2 envelope, spending one
+        OPK atomically at build time (docs/PREKEYS.md: sender-side
+        consumption happens when the envelope is BUILT, because
+        store-and-forward retries resend the identical envelope and
+        must never spend a second one). Returns (view, spk_only)."""
+        opk_row = self.store.take_peer_opk(contact["sign_pub"])
+        view = {"spk_id": spk["spk_id"], "spk_x_pub": spk["spk_x_pub"],
+                "spk_pq_pub": spk["spk_pq_pub"],
+                "opk": {"id": opk_row["opk_id"],
+                        "x_pub": opk_row["opk_x_pub"],
+                        "pq_pub": opk_row["opk_pq_pub"]}
+                if opk_row else None}
+        return view, opk_row is None
+
+    @staticmethod
+    def _v2_wire_json(envelope: dict) -> str:
+        """The stored wire blob for a v2 outgoing message: every
+        envelope field the identical-envelope resend needs, so the
+        daemon's flush loop can rebuild the envelope byte-for-byte
+        (same ephemeral key, same spent OPK) instead of re-encrypting
+        — a re-encryption would spend a second OPK and, worse, the
+        first envelope's OPK may already be consumed peer-side."""
+        blob = {"kem_ct": envelope["kem_ct"], "ct": envelope["ct"],
+                "eph_pub": envelope["eph_pub"],
+                "spk_id": envelope["spk_id"]}
+        if envelope.get("opk_id"):
+            blob["opk_id"] = envelope["opk_id"]
+        return json.dumps(blob)
+
+    def _deliver_envelope(self, contact: dict, envelope: dict,
+                          inner_id: str, prepared) -> bool:
+        """Blobs first, then the envelope, then receipt verification
+        — the delivery block shared by send() and the deferred
+        prekey path, so both behave identically on the wire."""
+        targets = delivery_addresses(contact)
+        if not targets:
+            return False
+        blobs_ok = True
+        for blob_id, ct_size in prepared:
+            ticket = build_blob_ticket(self.identity, blob_id, ct_size)
+            if deliver_blob(targets, ticket, self.blobs.path(blob_id),
+                            ct_size) == "retry":
+                blobs_ok = False
+                break
+        if not blobs_ok:
+            return False
+        code, resp = send_first(targets, "/v1/message", envelope)
+        if code == 200 and resp and verify_receipt(
+                resp.get("receipt") or {}, contact["sign_pub"],
+                contact.get("mldsa_pub", ""), inner_id):
+            self.store.set_out_status(
+                inner_id, "delivered",
+                receipt_sig=(resp["receipt"] or {}).get("sig"))
+            return True
+        return False
+
+    def deliver_prekey_queued(self, contact_or_query) -> int:
+        """Deliver queued messages that the v2 rules held back.
+
+        Two populations (docs/PREKEYS.md "Sending" rule 4 + the
+        re-encrypt-and-retry rule in "Rotation and expiry"):
+
+        * Messages stored with wire_ct=None: send() refused to build
+          any envelope (never v1) because no SPK was held. Now that a
+          bundle may be fetchable, rebuild each from its local copy
+          and deliver it as v2.
+        * Messages whose stored v2 envelope names an OPK our current
+          bundle view no longer knows (or a superseded SPK): the peer
+          likely rotated/expired that OPK, so a verbatim resend would
+          fail to open there. Refresh the bundle; if the peer's SPK
+          actually changed, rebuild fresh (new OPK spend) and deliver.
+          Otherwise the envelope is left for the daemon's generic
+          identical-envelope resend.
+
+        This path NEVER builds a v1 envelope. Returns how many
+        messages were delivered."""
+        if isinstance(contact_or_query, dict) \
+                and contact_or_query.get("sign_pub"):
+            contact = self.store.get_contact(
+                contact_or_query["sign_pub"]) or contact_or_query
+        else:
+            contact = self.resolve(contact_or_query)
+        if contact.get("status") != "accepted" \
+                or not contact.get("prekey_capable"):
+            return 0
+        peer = contact["sign_pub"]
+        delivered = 0
+        for msg in self.store.queued_outbox():
+            if msg["peer"] != peer:
+                continue
+            if not msg["wire_ct"]:
+                # Rule 4 queue: fetch first if we still hold no SPK.
+                if self.store.get_peer_spk(peer) is None:
+                    self.fetch_prekeys(contact)
+                if self.store.get_peer_spk(peer) is None:
+                    continue
+                if self._rebuild_and_deliver(msg, contact):
+                    delivered += 1
+                continue
+            # Stale-envelope check: only a v2 blob can go stale.
+            try:
+                blob = json.loads(msg["wire_ct"])
+            except Exception:
+                continue
+            if not isinstance(blob, dict) or "eph_pub" not in blob:
+                continue  # v1 blob: the generic flush loop owns it
+            stored = self.store.get_peer_spk(peer)
+            stored_spk_id = stored["spk_id"] if stored else None
+            known_opk_ids = {r["opk_id"] for r in
+                             self.store.list_peer_prekeys(peer)
+                             if r.get("opk_id")}
+            opk_id = blob.get("opk_id")
+            stale = (opk_id is not None and opk_id not in known_opk_ids) \
+                or stored_spk_id != blob.get("spk_id")
+            if not stale:
+                continue
+            self.fetch_prekeys(contact)
+            refreshed = self.store.get_peer_spk(peer)
+            if refreshed is None \
+                    or refreshed["spk_id"] == blob.get("spk_id"):
+                # No evidence the peer's keys actually changed — the
+                # stored envelope may still open there; leave it for
+                # the generic identical resend rather than spending
+                # another OPK on a guess.
+                continue
+            if self._rebuild_and_deliver(msg, contact):
+                delivered += 1
+        return delivered
+
+    def _rebuild_and_deliver(self, msg: dict, contact: dict) -> bool:
+        """Rebuild a queued message's v2 envelope from its stored
+        LOCAL copy (body + local attachment manifest + group row),
+        replace the stored wire blob, and attempt delivery. The
+        local manifest's data keys are wrapped to ourselves; the
+        wire copy re-wraps the same keys to the recipient — blob
+        ciphertext itself is never re-encrypted."""
+        spk = self.store.get_peer_spk(contact["sign_pub"])
+        if spk is None or not msg.get("local_ct"):
+            return False
+        try:
+            body = self._decrypt_local(msg["local_ct"])
+        except Exception:
+            return False
+        wire_metas, prepared = [], []
+        try:
+            local_metas = json.loads(msg.get("attachments") or "[]")
+        except Exception:
+            local_metas = []
+        for meta in local_metas:
+            if not isinstance(meta, dict):
+                continue
+            try:
+                data_key = self.identity.decrypt_from(
+                    self.identity.box_pub_b64, meta["key"])
+            except Exception:
+                continue
+            wire_metas.append({**meta, "key": self.identity.encrypt_for(
+                contact, data_key)})
+            prepared.append((meta["blob"], meta["ct_size"]))
+        group = None
+        if msg.get("group_id"):
+            row = self.store.get_group(msg["group_id"])
+            if row is not None:
+                group = {"id": row["id"], "name": row["name"],
+                         "members": row["members"]}
+            # A group row that is gone locally must not fail the
+            # delivery: the copy goes as a plain 1:1 message.
+        view, _spk_only = self._prekey_view(contact, spk)
+        envelope, inner = build_message_envelope(
+            self.identity, contact, body, msg_id=msg["id"],
+            ts=msg["ts"], attachments=wire_metas or None, group=group,
+            prekey=view)
+        self.store.set_message_wire(msg["id"],
+                                    self._v2_wire_json(envelope))
+        return self._deliver_envelope(contact, envelope, inner["id"],
+                                      prepared)
+
     def send(self, query: str, body: str, attachments=None,
              group: dict | None = None) -> dict:
         if not isinstance(body, str):
@@ -920,15 +1162,64 @@ class RelayClient:
                 prepared.append((wire["blob"], wire["ct_size"]))
         if not body.strip() and not wire_metas:
             raise RelayError("message needs text or an attachment")
+        # Mode selection (docs/PREKEYS.md "Sending" rules 1–4):
+        # non-capable contacts get v1 exactly as before; a capable
+        # contact gets v2 — with an OPK when one is held, SPK-only
+        # when the pool is drained — and when we hold no SPK for them
+        # at all we fetch first and, if that fails, QUEUE rather than
+        # ever downgrading them to static v1.
+        prekey_view, spk_only, prekey_pending = None, False, False
+        if contact.get("prekey_capable"):
+            spk = self.store.get_peer_spk(contact["sign_pub"])
+            if spk is None:
+                self.fetch_prekeys(contact)
+                spk = self.store.get_peer_spk(contact["sign_pub"])
+            if spk is None:
+                prekey_pending = True
+            else:
+                prekey_view, spk_only = self._prekey_view(contact, spk)
+        targets = delivery_addresses(contact)
+        if prekey_pending:
+            # Rule 4: NO envelope is built and nothing goes on the
+            # wire. The message is stored exactly like an
+            # unreachable-peer queue entry but with wire_ct=None —
+            # the marker deliver_prekey_queued (and the daemon flush)
+            # uses to rebuild it as v2 once a bundle is held. Blobs
+            # were still prepared above and are referenced below, so
+            # the deferred delivery can place them then.
+            msg_id, msg_ts = uuid.uuid4().hex, time.time()
+            self.store.add_message(
+                msg_id=msg_id, peer=contact["sign_pub"],
+                peer_box=contact["box_pub"], direction="out",
+                ts=msg_ts, status="queued", wire_ct=None,
+                local_ct=self._encrypt_local(body),
+                attachments=local_metas or None,
+                group_id=(group or {}).get("id"))
+            for blob_id, ct_size in prepared:
+                self.store.add_blob(blob_id, ct_size, "out",
+                                    peer=contact["sign_pub"],
+                                    msg_id=msg_id)
+            return {"id": msg_id, "to": contact["display"],
+                    "status": "queued", "ts": msg_ts,
+                    "tried": targets, "prekey_pending": True,
+                    "attachments": [
+                        {"name": m["name"], "mime": m["mime"],
+                         "size": m["size"], "sha256": m["sha256"]}
+                        for m in wire_metas]}
         envelope, inner = build_message_envelope(
             self.identity, contact, body,
-            attachments=wire_metas or None, group=group)
+            attachments=wire_metas or None, group=group,
+            prekey=prekey_view)
+        # v2 outgoing rows store the FULL envelope fields (see
+        # _v2_wire_json) so a retry resends the identical envelope;
+        # v1 rows keep the historical {kem_ct, ct} blob.
+        wire_ct = self._v2_wire_json(envelope) if prekey_view else \
+            json.dumps({"kem_ct": envelope["kem_ct"],
+                        "ct": envelope["ct"]})
         self.store.add_message(
             msg_id=inner["id"], peer=contact["sign_pub"],
             peer_box=contact["box_pub"], direction="out", ts=inner["ts"],
-            status="queued",
-            wire_ct=json.dumps({"kem_ct": envelope["kem_ct"],
-                                "ct": envelope["ct"]}),
+            status="queued", wire_ct=wire_ct,
             local_ct=self._encrypt_local(body),
             attachments=local_metas or None,
             group_id=(group or {}).get("id"))
@@ -937,29 +1228,18 @@ class RelayClient:
                                 peer=contact["sign_pub"],
                                 msg_id=inner["id"])
         status = "queued"
-        targets = delivery_addresses(contact)
-        if targets:
-            # Blobs go first; the envelope is only attempted once
-            # every blob is placed (or the peer provably predates
-            # blob support — then the text still goes, alone).
-            blobs_ok = True
-            for blob_id, ct_size in prepared:
-                ticket = build_blob_ticket(self.identity, blob_id,
-                                           ct_size)
-                if deliver_blob(targets, ticket,
-                                self.blobs.path(blob_id),
-                                ct_size) == "retry":
-                    blobs_ok = False
-                    break
-            if blobs_ok:
-                code, resp = send_first(targets, "/v1/message", envelope)
-                if code == 200 and resp and verify_receipt(
-                        resp.get("receipt") or {}, contact["sign_pub"],
-                        contact.get("mldsa_pub", ""), inner["id"]):
-                    self.store.set_out_status(
-                        inner["id"], "delivered",
-                        receipt_sig=(resp["receipt"] or {}).get("sig"))
-                    status = "delivered"
+        if self._deliver_envelope(contact, envelope, inner["id"],
+                                  prepared):
+            status = "delivered"
+        if spk_only:
+            # Rule 3: SPK-only mode means our OPK pool for this peer
+            # is drained — replenish it best-effort for the next
+            # message. A failed fetch changes nothing and must never
+            # surface as a send failure: the message already went.
+            try:
+                self.fetch_prekeys(contact)
+            except Exception:
+                pass
         return {"id": inner["id"], "to": contact["display"],
                 "status": status, "ts": inner["ts"],
                 "tried": targets,

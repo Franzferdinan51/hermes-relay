@@ -50,7 +50,7 @@ from pathlib import Path
 
 from . import PROTOCOL_VERSION
 from .blobs import BlobStore, BlobTooLarge, ct_cap_for
-from .crypto import b64d, generate_prekey_pair
+from .crypto import b64d, b64e, canonical_json, generate_prekey_pair
 from .discovery import (NullDiscovery, build_endpoint_record,
                         default_backend, resolve_card)
 from .identity import DBFILE, load_identity_at, load_keyfile_at
@@ -144,6 +144,15 @@ class RelayDaemon:
         self.blobs = BlobStore(self.home)
         self._last_gc = 0.0
         self._last_prekey_maint = 0.0
+        # Serializes every prekey generation/refill entry point
+        # (ensure / maintain / bundle build). ensure_prekeys counts
+        # the pool and then tops it up as separate store calls, so
+        # two concurrent runs — the flush thread's maintenance vs a
+        # fetch being served on a handler thread, or a test driving
+        # maintain_prekeys directly — could both compute the same
+        # shortfall and overshoot the pool (observed as 104 rows
+        # against a pool of 100 in the step-4 tests under load).
+        self._prekey_lock = threading.RLock()
         self.flush_interval = flush_interval if flush_interval is not None \
             else float(keyfile.get("flush_interval_secs", FLUSH_INTERVAL))
         # Add-by-ID discovery: publish our endpoint record to the DHT
@@ -285,14 +294,64 @@ class RelayDaemon:
             return 202, GENERIC_OK
         if obj.get("to") != self.identity.sign_pub_b64:
             return 202, GENERIC_OK
-        inner = open_message_envelope(self.identity, obj, contact)
+
+        # v2 ingress (docs/PREKEYS.md "Receiving and consumption",
+        # step 5): the lookup unwraps ONLY the prekey rows the
+        # envelope names, in memory, via the store API — secrets are
+        # never persisted or logged in plaintext. An unknown, wrong-
+        # kind or expired row declines (None), and the envelope then
+        # fails to open like any other bad envelope: generic 202.
+        def prekey_lookup(spk_id, opk_id):
+            try:
+                box = self._local_secret_box()
+                if box is None:
+                    return None
+                spk_row = self.store.get_own_prekey(spk_id)
+                if spk_row is None or spk_row.get("kind") != "spk":
+                    return None
+                spk_secrets = self.store.unwrap_own_prekey(spk_row, box)
+                out = {"spk_x_secret": spk_secrets["x_secret"],
+                       "spk_pq_secret": spk_secrets["pq_secret"]}
+                if opk_id:
+                    opk_row = self.store.get_own_prekey(opk_id)
+                    if opk_row is None or opk_row.get("kind") != "opk":
+                        return None
+                    if opk_row.get("expires_at") is not None \
+                            and opk_row["expires_at"] <= time.time():
+                        return None
+                    opk_secrets = self.store.unwrap_own_prekey(
+                        opk_row, box)
+                    out["opk_x_secret"] = opk_secrets["x_secret"]
+                    out["opk_pq_secret"] = opk_secrets["pq_secret"]
+                return out
+            except Exception:
+                return None
+
+        inner = open_message_envelope(
+            self.identity, obj, contact, prekey_lookup=prekey_lookup,
+            on_prekey_consumed=self.store.delete_own_prekey)
         if inner is None:
             return 202, GENERIC_OK
+        # A v2 envelope's OPK was hard-deleted the moment it opened,
+        # so its wire ciphertext can NEVER be opened again — storing
+        # only wire_ct would leave the message unreadable. Store the
+        # verified inner payload re-encrypted under the local data
+        # key (the client's _open_in reads local_ct first for v2
+        # rows). A v2 envelope cannot have opened without a local
+        # box (the lookup returns None without one), so local_ct
+        # exists for every stored v2 message. v1 storage unchanged.
+        local_ct = None
+        if "eph_pub" in obj:
+            box = self._local_secret_box()
+            if box is not None:
+                local_ct = b64e(bytes(box.encrypt(
+                    canonical_json(inner))))
         is_new = self.store.add_message(
             msg_id=inner["id"], peer=sender, direction="in",
             ts=float(inner.get("ts", time.time())), status="unread",
             wire_ct=json.dumps({"kem_ct": obj.get("kem_ct"),
                                 "ct": obj.get("ct")}),
+            local_ct=local_ct,
             peer_box=contact["box_pub"])
         if is_new:
             self._reference_attachments(inner, sender)
@@ -359,6 +418,10 @@ class RelayDaemon:
         return prekey_id
 
     def ensure_prekeys(self, now: float | None = None) -> bool:
+        with self._prekey_lock:
+            return self._ensure_prekeys(now)
+
+    def _ensure_prekeys(self, now: float | None = None) -> bool:
         """Guarantee a live SPK and a full OPK pool exist. Rotates
         the SPK when its lifetime has run out (the old SPK's row
         stays for its grace window — see maintain_prekeys)."""
@@ -382,6 +445,11 @@ class RelayDaemon:
 
     def maintain_prekeys(self, now: float | None = None,
                          force: bool = False) -> bool:
+        with self._prekey_lock:
+            return self._maintain_prekeys(now, force=force)
+
+    def _maintain_prekeys(self, now: float | None = None,
+                          force: bool = False) -> bool:
         """Rotation/refill housekeeping, run from the flush loop
         (throttled to hourly) and directly callable in tests.
         Expired issued OPKs and SPKs past their grace window are
@@ -413,6 +481,10 @@ class RelayDaemon:
         return self.ensure_prekeys(now=now)
 
     def build_own_prekey_bundle(self, now: float | None = None):
+        with self._prekey_lock:
+            return self._build_own_prekey_bundle(now)
+
+    def _build_own_prekey_bundle(self, now: float | None = None):
         """Our dual-signed bundle: current SPK + up to
         PREKEY_OPK_BATCH fresh OPKs, each marked issued (30-day
         expiry) as it is handed out — an OPK that fails the atomic
@@ -674,6 +746,23 @@ class RelayDaemon:
                 pending["request"])
             if status is not None:
                 self.store.clear_pending_request(pending["sign_pub"])
+        # Prekey deferred delivery BEFORE the generic loop
+        # (docs/PREKEYS.md step 5): messages queued with wire_ct=None
+        # for a prekey-capable contact (rule 4 — never v1) and stale
+        # v2 envelopes are the client's deliver_prekey_queued job.
+        # Per-peer isolation: one bad peer must never kill the flush.
+        prekey_peers = []
+        for msg in self.store.queued_outbox():
+            if msg["peer"] not in prekey_peers:
+                prekey_peers.append(msg["peer"])
+        for peer in prekey_peers:
+            contact = self.store.get_contact(peer)
+            if not contact or not contact.get("prekey_capable"):
+                continue
+            try:
+                self._ui_client().deliver_prekey_queued(contact)
+            except Exception:
+                continue
         delivered = 0
         for msg in self.store.queued_outbox():
             contact = self.store.get_contact(msg["peer"])
@@ -723,6 +812,13 @@ class RelayDaemon:
                 "from": self.identity.sign_pub_b64, "to": msg["peer"],
                 "kem_ct": blob["kem_ct"], "ct": blob["ct"],
             }
+            # v2 rows carry the extra envelope fields in the stored
+            # blob (client._v2_wire_json): pass them through so the
+            # resend is the IDENTICAL envelope — same ephemeral key,
+            # same already-spent OPK — never a re-encryption.
+            for field in ("eph_pub", "spk_id", "opk_id"):
+                if blob.get(field):
+                    envelope[field] = blob[field]
             status, body = send_first(targets, "/v1/message", envelope)
             if status == 200 and body and verify_receipt(
                     body.get("receipt") or {}, msg["peer"],

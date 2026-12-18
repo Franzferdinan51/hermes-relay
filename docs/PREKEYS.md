@@ -7,8 +7,10 @@ objects + v2 envelope path) 2026-12-16, step 4 (daemon
 one deliberate deferral: daemon ingress for v2 envelopes lands
 with step 5, because consuming an OPK at ingress would leave the
 stored wire ciphertext unreadable by the client's v1-only read
-path (see ROADMAP). Steps 5–7 (client, integration tests,
-docs/vectors) remain. This is
+path (see ROADMAP). Step 5 (client send/read paths + daemon v2
+ingress; incoming v2 payloads are stored re-encrypted under the
+local data key) landed 2026-12-18. Steps 6–7 (the full two-daemon
+integration drill, docs/vectors) remain. This is
 the design the ROADMAP's "Forward secrecy via one-time prekeys
 (PQXDH-style)" item asked for, written before implementation, per
 the project's design-first rule (the same way docs/GROUPS.md

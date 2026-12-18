@@ -279,9 +279,55 @@ first so the history is visible.
         only — wiring ingress before the read path would consume
         OPKs and leave messages unreadable. It lands with step 5/6
         below, where the v2 incoming-storage story is decided.
-  - [ ] client.py: capability pinning + send-path mode selection
-        (+ the v2 read path / incoming-storage decision above)
+  - [x] client.py: capability pinning + send-path mode selection
+        (+ the v2 read path / incoming-storage decision above) —
+        shipped 2026-12-18 (nightly run): `fetch_prekeys` verifies
+        the peer's dual-signed bundle entire (any failure discards
+        the whole bundle and pins nothing), saves it and sets the
+        one-way capability pin. Send path implements design rules
+        1–4: non-capable → v1 unchanged; capable → v2, spending one
+        OPK atomically at build time; SPK-only when the pool is
+        drained, with a best-effort refetch afterwards; capable but
+        no SPK held → fetch first, and if that fails the message is
+        stored queued with wire_ct=None and NO envelope is built —
+        never a v1 downgrade. `deliver_prekey_queued` (driven by
+        the daemon flush) rebuilds those held messages as v2 once a
+        bundle is held, and rebuilds a stale v2 envelope after a
+        bundle refresh when the peer's SPK actually changed
+        (re-encrypt-and-retry); otherwise retries resend the
+        IDENTICAL envelope — the flush loop now passes eph_pub /
+        spk_id / opk_id through from the stored blob. Daemon ingress
+        for v2 envelopes is wired (the step-4 deferral is closed):
+        handle_message passes a prekey_lookup that unwraps only the
+        named SPK/OPK rows in memory and an on_prekey_consumed that
+        hard-deletes the OPK. Incoming-storage decision: a v2
+        envelope's wire ciphertext can never be opened again once
+        its OPK is consumed, so the daemon stores the verified inner
+        payload re-encrypted under the local data key in local_ct,
+        and the client's _open_in prefers that copy for incoming v2
+        rows (any failure falls through to the v1 wire path).
+        Tests (tests/test_prekeys_client.py) cover fetch + pin,
+        tampered-bundle rejection, OPK spend-once across sends,
+        consumption + verbatim-replay rejection, downgrade refusal
+        then deferred v2 delivery, SPK-only mode, the v1 regression
+        shape, and the stolen-keyfile simulation below. Same commit
+        also fixes a prekey-generation race the step-4 tests exposed
+        under load: ensure/maintain/bundle-build are now serialized
+        per daemon (an unserialized count-then-top-up could
+        overshoot the OPK pool, 104 rows against a pool of 100).
+        Follow-ups: the contact-accept piggyback (design: an accept
+        MAY carry a starter bundle) is NOT implemented — pinning
+        sources are fetch (both directions) only; per-message
+        SPK-only UI surfacing remains the open owner question in
+        the design.
   - [ ] integration tests incl. stolen-keyfile simulation
+        (partially landed with step 5: the client test file above
+        includes the stolen-keyfile simulation, OPK-mode exchange
+        with consumption assertions, SPK-only fallback, and
+        downgrade refusal against real daemons; still owed: the
+        full two-daemon drill over HTTP for the deferred-delivery
+        and stale-envelope rebuild paths, and old-build interop
+        asserted end-to-end rather than by wire shape)
   - [ ] PROTOCOL.md §3.1/§5.6/§8/§11 + v2 test vector
 - **What:** contacts exchange batches of signed one-time prekeys
   (X25519 + ML-KEM) via a new protocol object; each message consumes
