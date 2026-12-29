@@ -320,14 +320,27 @@ first so the history is visible.
         sources are fetch (both directions) only; per-message
         SPK-only UI surfacing remains the open owner question in
         the design.
-  - [ ] integration tests incl. stolen-keyfile simulation
-        (partially landed with step 5: the client test file above
-        includes the stolen-keyfile simulation, OPK-mode exchange
-        with consumption assertions, SPK-only fallback, and
-        downgrade refusal against real daemons; still owed: the
-        full two-daemon drill over HTTP for the deferred-delivery
-        and stale-envelope rebuild paths, and old-build interop
-        asserted end-to-end rather than by wire shape)
+  - [x] integration tests incl. stolen-keyfile simulation
+        — shipped 2026-12-29 (nightly run): the stolen-keyfile
+        simulation landed with step 5 (client test file above);
+        this run added tests/test_prekeys_drill.py closing the
+        rest: deferred delivery driven by the daemon flush loop
+        itself over HTTP (queued wire_ct=None → restarted daemon
+        fetches, rebuilds as v2, delivers; OPK consumed at Bob's
+        ingress, envelope bound to Bob's actual current SPK,
+        exactly one copy stored), the stale-envelope rebuild
+        (queued v2 envelope whose SPK rotates past grace and is
+        hard-deleted — with a positive control proving the same
+        reconstructed envelope opens before rotation, grace-window
+        survival and OPK hard-deletion asserted, verbatim replay
+        rejected, rebuild spends a fresh OPK against the new SPK
+        and delivers), and old-build interop asserted end-to-end
+        (v1 exchange in both directions between daemons whose
+        clients never touch prekeys; no capability pin and no peer
+        bundle created on either side). Review lane (Juno subagent)
+        found the first draft's negative claims outran its
+        assertions; the shipped file's prose matches what it
+        proves. Full suite: 329 passed / 6 skipped.
   - [ ] PROTOCOL.md §3.1/§5.6/§8/§11 + v2 test vector
 - **What:** contacts exchange batches of signed one-time prekeys
   (X25519 + ML-KEM) via a new protocol object; each message consumes
