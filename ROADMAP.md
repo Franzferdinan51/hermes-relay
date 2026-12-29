@@ -340,7 +340,7 @@ first so the history is visible.
         bundle created on either side). Review lane (Juno subagent)
         found the first draft's negative claims outran its
         assertions; the shipped file's prose matches what it
-        proves. Full suite: 329 passed / 6 skipped.
+        proves. Full suite: 335 passed / 6 skipped (on the pushed tree, which also carries the two notify/PQ commits that landed on origin/main after step 5).
   - [ ] PROTOCOL.md §3.1/§5.6/§8/§11 + v2 test vector
 - **What:** contacts exchange batches of signed one-time prekeys
   (X25519 + ML-KEM) via a new protocol object; each message consumes
