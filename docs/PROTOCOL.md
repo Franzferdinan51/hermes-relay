@@ -94,6 +94,82 @@ Decryption reverses: decapsulate with `R.kem_secret`, recompute `ss_x`
 from `R.box_secret` and `S.box_pub`, derive, open. Security holds if
 either KEM half holds.
 
+### 3.1 The v2 agreement — prekeys (forward secrecy)
+
+§3 is static-to-static: a stolen keyfile decrypts every recorded
+envelope, retroactively. The v2 agreement (design: docs/PREKEYS.md)
+fixes that for contacts that announce prekey capability. It is used
+ONLY for message envelopes (§5.3) and ONLY with a peer whose own
+dual-signed bundle (§5.6) the sender has verified — capability is
+learned from the peer itself, never from a third party, and once a
+contact is known prekey-capable a sender MUST NOT fall back to §3
+for that contact (the sending rules are PREKEYS.md "Sending" 1–4;
+a capable contact with no held bundle queues the message instead of
+downgrading).
+
+Each identity additionally maintains, per algorithm half:
+
+- one **signed prekey (SPK)** — a medium-term X25519 + ML-KEM-768
+  pair with an `spk_id` and a 30-day lifetime, distributed only
+  inside dual-signed bundles (§5.6). On rotation the previous SPK's
+  private halves are kept for a 7-day grace window, then
+  hard-deleted;
+- a pool of **one-time prekeys (OPKs)** — X25519 + ML-KEM-768 pairs,
+  each with a unique `opk_id`, handed out in batches (§5.6) and
+  consumed by exactly one message.
+
+To v2-encrypt plaintext `P` from sender S to recipient R:
+
+1. S generates a fresh **ephemeral X25519 pair** (EK), used for
+   this message only — never stored, never reused.
+2. `ss1 = X25519(EK.secret, R.spk_x_pub)` (raw scalarmult, as §3).
+3. `ss2 = X25519(S.box_secret, R.spk_x_pub)` — the sender's
+   long-term key against the SPK, preserving §3's
+   sender-authenticating property.
+4. If an OPK is held for R: `ss3 = X25519(EK.secret, R.opk_x_pub)`
+   and `(kem_ct, ss_pq) = ML-KEM-768.Encaps(R.opk_pq_pub)`. If not
+   (**SPK-only mode**): `ss3` is omitted and the PQ half
+   encapsulates to R's **SPK** ML-KEM key instead.
+5. `key = HKDF-SHA256(ikm = ss1 ‖ ss2 ‖ ss3 ‖ ss_pq, salt = 32 zero
+   bytes, info = "hermes-relay/hybrid-kem/v2", len = 32)`; `ct` is
+   the §3 step-4 SecretBox under `key`. The v2 info string
+   domain-separates v2 keys from v1 keys over any input.
+
+The envelope (§5.3) gains `eph_pub` (the EK public), `spk_id`, and —
+in OPK mode only — `opk_id`; `v` stays 1 and `kem_ct`/`ct` keep
+their meanings. A receiver distinguishes v2 envelopes by the
+presence of `eph_pub`. The inner signed payload (§5.3) is
+byte-for-byte the v1 format.
+
+Receiving: the receiver looks up the named SPK (current, or
+previous within its grace window) and, if `opk_id` is present, that
+OPK. An unknown id — or an OPK row past its issued expiry — makes
+the lookup decline and the envelope drops, generic `202` (§5.3
+discipline). SPK expiry is enforced differently: not by a
+receive-time check, but by the rotation/grace lifecycle above —
+an SPK past its grace window is hard-deleted by maintenance, after
+which its id is simply unknown.
+An `opk_id` with no OPK halves behind it — e.g. one injected onto a
+captured SPK-only envelope, whose outer fields are unsigned — MUST
+fail the open, never open SPK-only and consume. Symmetrically,
+stripping `opk_id` from an OPK-mode envelope fails: its `kem_ct`
+was encapsulated to the OPK, so the SPK-only derivation does not
+open it. There is no path from a v2 envelope to the §3 static
+decryption — an envelope that announced prekeys is never opened
+with long-term keys. On a **successful** SecretBox open of an
+OPK-mode envelope, the OPK's private halves are **hard-deleted
+immediately**, before payload signature verification (consumption
+is deletion, not a flag; an envelope that fails to *open* consumes
+nothing). Payload dual-signature verification is unchanged and
+still required. A captured OPK-mode envelope re-sent verbatim after
+consumption therefore fails to open at all — the private half no
+longer exists — which is the forward-secrecy property: a later
+keyfile compromise cannot decrypt it either, because prekey private
+halves never live in the keyfile (§8). SPK-only envelopes carry the
+weaker bound: they fall to a compromise that includes the *current*
+SPK private half, so their secrecy horizon is the SPK rotation
+(≤ 30 days + 7-day grace), not per-message.
+
 ## 4. Invite tokens
 
 `hr1_` + base64url(canonical JSON of a public card plus `"v": 1`).
@@ -293,6 +369,57 @@ attachment corrupt and the bytes are never presented as the file.
 MUST ignore it and show the text. Attachments are simply invisible
 to such a peer — the message is never dropped over them.
 
+### 5.6 `POST /v1/prekey-fetch` — prekey distribution (§3.1)
+
+The request is a dual-signed object whose `from` is the requester's
+full public card (§1):
+
+```json
+{ "v": 1, "type": "prekey_fetch", "from": { ...card... },
+  "ts": ..., "sig": "...", "pq_sig": "..." }
+```
+
+Receiver behavior, in order: per-source rate limit (reference:
+30/min) BEFORE any signature work; the requester is not blocked;
+the requester is an **accepted contact whose card's keys match the
+keys pinned for them**; only then is the fetch itself verified
+(dual signatures, `ts` within 900 s of the local clock). Every
+failure — unknown, blocked, tampered, stripped, stale,
+rate-limited — returns the same generic `202 {"status":
+"accepted"}` as §5.1 and nothing else, so the order is invisible
+from outside. Only an accepted contact receives the bundle:
+
+```json
+{ "v": 1, "type": "prekey_bundle", "from": "<sign_pub>",
+  "spk": {"id": "...", "x_pub": "...", "pq_pub": "...",
+          "expires": ...},
+  "opks": [{"id": "...", "x_pub": "...", "pq_pub": "..."}],
+  "ts": ..., "sig": "...", "pq_sig": "..." }
+```
+
+dual-signed over the whole object (canonical form, §2). The bundle
+carries the current SPK plus **up to 10** fresh OPKs; each OPK is
+handed out **exactly once** (an atomic fresh→issued transition on
+the serving side, 30-day issued expiry), so two fetchers never
+receive the same OPK. A valid fetch also pins the *fetcher* as
+prekey-capable on the server side — capability flows from a peer's
+own signed objects, in both directions.
+
+A receiver of a bundle MUST verify, and discard the bundle entire
+on any failure: both signature halves; `from` equals the pinned
+contact's `sign_pub` and the signatures verify against that
+contact's keys; the SPK carries a finite `expires` in the future;
+the bundle's signed `ts` is at most 30 days old and not more than
+900 s in the future; key lengths are 32 / 1184 (§2 rule for all key
+material); OPK ids are unique and distinct from the SPK's id, the
+`(x_pub, pq_pub)` key pairs are unique as pairs and distinct from
+the SPK's pair, and OPKs number at most 100. A contact-accept
+(§5.2) MAY additionally carry a `prekeys` field with the accepter's
+bundle, so a relationship's first message can already be v2; peers
+that predate prekeys ignore the field (§10). (The reference
+implementation does not yet send the piggyback — pinning sources
+are fetch, both directions.)
+
 ## 6. Blocking
 
 Blocking is a purely local state (a blocklist keyed by `sign_pub`); it
@@ -328,6 +455,16 @@ blocklist entry only; it does not recreate a contact.
   form as sent message bodies.
 - Private keys MUST live in a file with owner-only permissions
   (0600) — or an OS keychain of equivalent restriction.
+- Prekey private halves (§3.1) MUST NOT live in the keyfile: they
+  are stored in the local database **encrypted under the keyfile's
+  local at-rest key**, so neither artifact alone — stolen keyfile
+  or stolen database — can decrypt a v2 envelope. Consumed OPK
+  halves, expired issued OPKs, and SPKs past their grace window are
+  hard-deleted, not flagged. Key backup (§README) carries the
+  keyfile only, deliberately: a restored account has no prekeys,
+  generates a fresh SPK, and peers re-fetch (§5.6) — a backup that
+  carried live prekey halves would resurrect the retroactive-
+  decryption problem §3.1 exists to close.
 - Exports are the only sanctioned plaintext path, and are local-only,
   user-initiated operations.
 
@@ -343,7 +480,7 @@ send(address: string, path: string, payload: json) ->
 
 and a receive side that hands parsed JSON objects to the same
 handlers (`contact-request`, `contact-accept`, `message`,
-`blob-check`). The blob body transfer (§5.5) is the one non-JSON
+`blob-check`, `prekey-fetch`). The blob body transfer (§5.5) is the one non-JSON
 flow: a transport must additionally move a raw byte stream under a
 signed ticket header, or attachments degrade to text-only over that
 transport. v1 ships
@@ -382,6 +519,9 @@ misread MUST NOT.
 | endpoint record (§12) | ~9 KB canonical JSON (chunked on the DHT) |
 | attachment blob (§5.5) | plaintext + 24 B header + 20 B per MiB frame (4 B length + 16 B MAC) |
 | blob ticket (§5.5) | ~4.6 KB (dual-signed, same shape as a receipt) |
+| prekey fetch (§5.6) | ~9 KB (card + dual signatures, same shape as a contact-request) |
+| prekey bundle (§5.6) | ~8 KB with 1 OPK, ~23 KB at the full 10-OPK batch (measured 2027-01-01 from the §13 vectors: SPK ≈ 1.7 KB, each OPK ≈ 1.7 KB, dual signatures ≈ 4.5 KB) |
+| v2 message envelope (§3.1) | body + ~7.9 KB overhead (v1 overhead + `eph_pub` + prekey ids; the KEM ct is the same 1088 B) |
 
 ## 12. Discovery — add-by-ID (Mainline DHT, BEP 44)
 
@@ -499,10 +639,20 @@ An implementation conforms to v1 when every item holds:
 | 15 | Stripped-signature downgrade fails — no classical-only fallback (§2) | negatives `dual_signature_stripped_pq`, `dual_signature_stripped_classical` (unit + protocol level) |
 | 16 | Tampered signed object / ciphertext fails (§2/§3/§5.3) | negatives `dual_signature_tampered_object`, `envelope_tampered_ciphertext` |
 | 17 | Unknown protocol version is rejected, not decrypted (§10) | negative `envelope_wrong_version` |
+| 18 | HKDF v2 step: ikm = ss1 ‖ ss2 ‖ ss3 ‖ ss_pq, info `hermes-relay/hybrid-kem/v2`; ss3 omitted in SPK-only mode; v2 keys domain-separated from v1 (§3.1) | `hkdf_hybrid_key_v2`: fixed secrets → both recorded derived keys |
+| 19 | Prekey bundle dual-verifies against the pinned card: both halves, `from` pin, finite future SPK expiry, unique OPK ids/keys (§5.6) | `prekey_bundle` + `bob_prekeys` (test SPK/OPK publics) + negative `prekey_bundle_stripped_pq` |
+| 20 | Expired-SPK bundle is rejected entire (§5.6) | negative `prekey_bundle_expired_spk` (verify at `bob_prekeys.spk.expires + 1`) |
+| 21 | Prekey fetch dual-verifies; a fetch more than 900 s from its signed `ts` is rejected (§5.6) | `prekey_fetch` + negative `prekey_fetch_stale` |
+| 22 | v2 OPK-mode envelope opens via the prekey lookup to the exact inner payload, and the successful open consumes the named OPK (§3.1) | `message_envelope_v2` + `bob_prekeys` private halves |
+| 23 | v2 SPK-only envelope (no `opk_id`) opens with the SPK halves only and consumes nothing (§3.1) | `message_envelope_v2_spk_only` |
+| 24 | No v2 downgrade: stripping `opk_id` fails the open, an injected `opk_id` fails without consuming, and a v2 envelope never falls back to the v1 static path (§3.1) | negatives `v2_envelope_stripped_opk_id`, `v2_envelope_injected_opk_id`, `v2_envelope_no_v1_fallback` |
+| 25 | An envelope whose lookup no longer holds the named OPK cannot open — verbatim replay after consumption fails (§3.1). The vector proves the lookup-miss rejection; that consumption itself is a hard DELETE is proven by the reference suite (`tests/test_prekeys_store.py`, `tests/test_prekeys_client.py`) | negative `v2_envelope_consumed_opk` (lookup without the OPK) |
 
 Items with no wire surface to vector — the generic-`202` admission
-rule (§5.1), blocking semantics (§6), address selection (§7), and
-at-rest requirements (§8) — are covered by the reference suite's
+rule (§5.1, and §5.6 for prekey-fetch), blocking semantics (§6),
+address selection (§7), and at-rest requirements (§8, including the
+prekey storage rule) — are covered by the reference suite's
 integration and audit-invariant tests (`tests/test_integration.py`,
-`tests/test_audit_invariants.py`) rather than by vectors; a second
-implementation must still implement them to conform.
+`tests/test_audit_invariants.py`, `tests/test_prekeys_*.py`) rather
+than by vectors; a second implementation must still implement them
+to conform.

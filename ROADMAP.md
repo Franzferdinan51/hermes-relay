@@ -341,7 +341,36 @@ first so the history is visible.
         found the first draft's negative claims outran its
         assertions; the shipped file's prose matches what it
         proves. Full suite: 335 passed / 6 skipped (on the pushed tree, which also carries the two notify/PQ commits that landed on origin/main after step 5).
-  - [ ] PROTOCOL.md §3.1/§5.6/§8/§11 + v2 test vector
+  - [x] PROTOCOL.md §3.1/§5.6/§8/§11 + v2 test vector
+        — shipped 2027-01-01 (nightly run): PROTOCOL.md gains §3.1
+        (the v2 agreement: ss1/ss2/ss3 construction, HKDF info
+        `hermes-relay/hybrid-kem/v2`, envelope fields, consumption
+        = hard deletion on successful open, no v1 fallback, the
+        injected/stripped `opk_id` rules, SPK-only's weaker bound),
+        §5.6 (`/v1/prekey-fetch`: accepted-contacts-only, rate
+        limit before signature work, generic 202 otherwise; bundle
+        shape + the full verify-or-discard rule set; the accept
+        piggyback noted as not yet sent by the reference), a §8
+        prekey at-rest bullet (halves wrapped under the keyfile's
+        local_key, never in the keyfile; backup interaction), §9's
+        handler list, and §11 measured sizes (bundle ≈8 KB at
+        1 OPK / ≈23 KB at the 10-OPK batch, fetch ≈9 KB, v2
+        envelope overhead ≈7.9 KB). docs/test-vectors.json gains
+        the v2 vectors via the generator: `hkdf_hybrid_key_v2`
+        (both modes + domain separation), Bob's published test
+        SPK/OPK (`bob_prekeys`), a dual-signed `prekey_bundle` and
+        `prekey_fetch`, recorded v2 envelopes in OPK and SPK-only
+        mode, and seven negatives (stripped bundle PQ half,
+        expired SPK, stale fetch, stripped `opk_id`, injected
+        `opk_id`, no-v1-fallback, consumed-OPK replay).
+        tests/test_vectors.py checks them all (§13 checklist items
+        18–25). README's threat model and
+        PREKEYS.md status updated to match: **the prekey item is
+        complete — all seven implementation steps shipped.**
+        Follow-ups remain the ones already noted in step 5: the
+        contact-accept piggyback is specified (§5.6) but not sent,
+        and per-message SPK-only UI surfacing is still the design's
+        open owner question.
 - **What:** contacts exchange batches of signed one-time prekeys
   (X25519 + ML-KEM) via a new protocol object; each message consumes
   one, so a later keyfile compromise doesn't decrypt recorded traffic.

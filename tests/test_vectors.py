@@ -22,13 +22,15 @@ import nacl.signing
 import pytest
 
 from hermes_relay import pq
-from hermes_relay.crypto import (Identity, _hybrid_key, b64d, b64e,
-                                 canonical_json, fingerprint_of,
-                                 verify_dual)
+from hermes_relay.crypto import (Identity, _hybrid_key, _hybrid_key_v2,
+                                 b64d, b64e, canonical_json,
+                                 fingerprint_of, verify_dual)
 from hermes_relay.discovery import (relay_id_from_pubs,
                                     verify_endpoint_record)
 from hermes_relay.protocol import (open_message_envelope, parse_invite,
-                                   verify_contact_request, verify_receipt)
+                                   verify_contact_request,
+                                   verify_prekey_bundle,
+                                   verify_prekey_fetch, verify_receipt)
 
 VECTORS = json.loads(
     (Path(__file__).parent.parent / "docs" / "test-vectors.json")
@@ -246,3 +248,135 @@ def test_negative_endpoint_record_expired_and_wrong_id():
     with pytest.raises(ValueError):
         verify_endpoint_record(record, VECTORS["bob"]["relay_id"],
                                now=case["verify_now"])
+
+
+# ---------------------------------------------------------------------------
+# v2 prekeys (PROTOCOL §3.1 / §5.6) — recorded instances, like the PQ
+# material above: the checker decrypts/verifies the recorded values
+# with the published test prekey secrets; it never reproduces the
+# sender's ephemeral key or the ML-KEM encapsulation.
+# ---------------------------------------------------------------------------
+
+def _bob_prekey_lookup(spk_id, opk_id, *, opk_available=True):
+    """Play the recipient's store for the vector envelopes: SPK
+    halves always (when the id matches), OPK halves only for the
+    named OPK and only while it is unconsumed."""
+    pre = VECTORS["bob_prekeys"]
+    if spk_id != pre["spk"]["id"]:
+        return None
+    secrets = {"spk_x_secret": b64d(pre["spk"]["x_secret"]),
+               "spk_pq_secret": b64d(pre["spk"]["pq_secret"])}
+    if opk_id is not None:
+        if not opk_available or opk_id != pre["opk"]["id"]:
+            return None
+        secrets["opk_x_secret"] = b64d(pre["opk"]["x_secret"])
+        secrets["opk_pq_secret"] = b64d(pre["opk"]["pq_secret"])
+    return secrets
+
+
+def test_hkdf_hybrid_key_v2():
+    case = VECTORS["hkdf_hybrid_key_v2"]
+    ss = [bytes.fromhex(case[k]) for k in
+          ("ss1_eph_x_spk_hex", "ss2_sender_x_spk_hex",
+           "ss3_eph_x_opk_hex", "ss_mlkem_hex")]
+    assert _hybrid_key_v2(*ss).hex() == case["derived_key_opk_mode_hex"]
+    spk_only = _hybrid_key_v2(ss[0], ss[1], None, ss[3])
+    assert spk_only.hex() == case["derived_key_spk_only_hex"]
+    # the two v2 modes derive different keys, and the v2 info
+    # string domain-separates v2 from the v1 derivation
+    assert spk_only != _hybrid_key_v2(*ss)
+    assert _hybrid_key_v2(*ss) != _hybrid_key(ss[0], ss[3])
+
+
+def test_prekey_bundle_vector():
+    case = VECTORS["prekey_bundle"]
+    bundle = case["object"]
+    assert verify_prekey_bundle(bundle, BOB.public_card(),
+                                now=case["verify_now"])
+    assert bundle["spk"]["id"] == VECTORS["bob_prekeys"]["spk"]["id"]
+    assert [o["id"] for o in bundle["opks"]] == \
+        [VECTORS["bob_prekeys"]["opk"]["id"]]
+
+
+def test_prekey_fetch_vector():
+    case = VECTORS["prekey_fetch"]
+    assert verify_prekey_fetch(case["object"], now=case["verify_now"])
+
+
+def test_v2_message_envelope_opk_vector():
+    case = VECTORS["message_envelope_v2"]
+    consumed = []
+    inner = open_message_envelope(
+        BOB, case["envelope"], ALICE.public_card(),
+        prekey_lookup=_bob_prekey_lookup,
+        on_prekey_consumed=consumed.append)
+    assert inner == case["expected_inner_payload"]
+    # a successful OPK-mode open consumes exactly that OPK (§3.1)
+    assert consumed == [VECTORS["bob_prekeys"]["opk"]["id"]]
+
+
+def test_v2_message_envelope_spk_only_vector():
+    case = VECTORS["message_envelope_v2_spk_only"]
+    assert "opk_id" not in case["envelope"]
+    consumed = []
+    inner = open_message_envelope(
+        BOB, case["envelope"], ALICE.public_card(),
+        prekey_lookup=_bob_prekey_lookup,
+        on_prekey_consumed=consumed.append)
+    assert inner == case["expected_inner_payload"]
+    assert consumed == []  # SPK-only mode consumes nothing
+
+
+def test_negative_prekey_bundle_and_fetch():
+    _negative("prekey_bundle_stripped_pq")
+    _negative("prekey_bundle_expired_spk")
+    _negative("prekey_fetch_stale")
+    bundle = copy.deepcopy(VECTORS["prekey_bundle"]["object"])
+    bundle["pq_sig"] = ""
+    assert not verify_prekey_bundle(
+        bundle, BOB.public_card(),
+        now=VECTORS["prekey_bundle"]["verify_now"])
+    # verified after the SPK's expiry, the bundle is rejected entire
+    assert not verify_prekey_bundle(
+        VECTORS["prekey_bundle"]["object"], BOB.public_card(),
+        now=VECTORS["bob_prekeys"]["spk"]["expires"] + 1)
+    fetch = VECTORS["prekey_fetch"]["object"]
+    assert not verify_prekey_fetch(fetch, now=fetch["ts"] + 901)
+
+
+def test_negative_v2_envelope_downgrade_and_consumption():
+    _negative("v2_envelope_stripped_opk_id")
+    _negative("v2_envelope_no_v1_fallback")
+    _negative("v2_envelope_consumed_opk")
+    _negative("v2_envelope_injected_opk_id")
+    env = copy.deepcopy(VECTORS["message_envelope_v2"]["envelope"])
+    # stripping opk_id must NOT open the envelope SPK-only: the KEM
+    # ciphertext was encapsulated to the OPK, so the open fails
+    del env["opk_id"]
+    assert open_message_envelope(
+        BOB, env, ALICE.public_card(),
+        prekey_lookup=_bob_prekey_lookup) is None
+    env = copy.deepcopy(VECTORS["message_envelope_v2"]["envelope"])
+    # no prekey lookup → no v1 static fallback for a v2 envelope
+    assert open_message_envelope(BOB, env, ALICE.public_card()) is None
+    # the lookup no longer holds the named OPK (the state after
+    # consumption — a hard DELETE in the store, proven there by
+    # test_prekeys_store.py): verbatim replay fails at the lookup
+    assert open_message_envelope(
+        BOB, env, ALICE.public_card(),
+        prekey_lookup=lambda s, o: _bob_prekey_lookup(
+            s, o, opk_available=False)) is None
+    # an opk_id injected onto a captured SPK-only envelope (outer
+    # fields are unsigned) must fail AND must not consume: the
+    # lookup here returns SPK halves only, and the protocol layer
+    # refuses to open an envelope that names an OPK it has no
+    # halves for
+    env = copy.deepcopy(
+        VECTORS["message_envelope_v2_spk_only"]["envelope"])
+    env["opk_id"] = VECTORS["bob_prekeys"]["opk"]["id"]
+    consumed = []
+    assert open_message_envelope(
+        BOB, env, ALICE.public_card(),
+        prekey_lookup=lambda s, o: _bob_prekey_lookup(s, None),
+        on_prekey_consumed=consumed.append) is None
+    assert consumed == []

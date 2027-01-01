@@ -573,10 +573,16 @@ backup tool: a passphrase should never travel through tool-call logs.
   store — but a peer necessarily knows your advertised addresses.
   Attachment filenames and types are inside the encrypted payload,
   but a blob push's size and timing are as visible as any message's.
-- **No forward secrecy in v1.** Keys are static: if your keyfile is
-  stolen, recorded ciphertext to/from you can be decrypted. (BitChat's
-  Noise sessions with one-time prekeys — the PQXDH pattern — are the
-  roadmap fix; see ROADMAP.md.)
+- **Forward secrecy is per-contact, not universal.** Contacts that
+  exchange prekey bundles (PROTOCOL §3.1/§5.6) get v2 envelopes:
+  in OPK mode each message consumes a one-time prekey whose private
+  half is hard-deleted on open, so a later keyfile theft cannot
+  decrypt that recorded traffic; SPK-only v2 messages are bounded
+  by the 30-day signed-prekey rotation instead. Contacts that never
+  announce prekey capability still use static v1 keys — for them a
+  stolen keyfile decrypts recorded traffic, exactly as in v1. There
+  is no ratchet and no post-compromise security (docs/PREKEYS.md
+  states the limits plainly).
 - **Your own machine.** Malware or another local user with access to
   `~/.hermes-relay` owns the account. The 0600/0700 permissions are the
   boundary; there is no passphrase layer in v1 (also on the roadmap).
@@ -615,8 +621,9 @@ delivery, copy/paste invite links, and the panic-wipe idea (≈ our
 delete-account). Deliberate differences: our transport is IP, not
 Bluetooth mesh; our mutual-add gate is stricter than open mesh channels;
 and our PQ story is hybrid KEM/dual signatures rather than Noise
-sessions. BitChat's Noise + one-time-prekey design is the reference for
-our forward-secrecy roadmap item.
+sessions. BitChat's Noise + one-time-prekey design was the reference
+for our forward-secrecy work (shipped as the v2 prekey agreement,
+PROTOCOL §3.1).
 
 ## Roadmap
 

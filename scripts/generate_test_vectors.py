@@ -10,7 +10,13 @@ against the reference implementation's wire behavior without running
 any Python: canonical JSON bytes, fingerprint / Relay ID derivation,
 the HKDF hybrid-key step, dual-signature verification, ML-KEM
 decapsulation, hybrid decryption, and full recorded protocol objects
-(contact request, message envelope, receipt, endpoint record).
+(contact request, message envelope, receipt, endpoint record) — plus
+the v2 prekey agreement (PROTOCOL §3.1/§5.6): the v2 HKDF step, a
+dual-signed prekey bundle and fetch, and recorded v2 message
+envelopes in both OPK and SPK-only mode. The prekey pairs are
+recorded instances like the PQ keys (X25519 half included — the
+reference generator draws them at random), with their test secrets
+published alongside, exactly like the identity blocks.
 
 Determinism, honestly:
 
@@ -44,13 +50,15 @@ import nacl.public  # noqa: E402
 import nacl.signing  # noqa: E402
 
 from hermes_relay import pq  # noqa: E402
-from hermes_relay.crypto import (Identity, _hybrid_key, b64e,  # noqa: E402
-                                 canonical_json)
+from hermes_relay.crypto import (Identity, _hybrid_key,  # noqa: E402
+                                 _hybrid_key_v2, b64e, canonical_json,
+                                 generate_prekey_pair)
 from hermes_relay.discovery import (build_endpoint_record,  # noqa: E402
                                     identity_relay_id)
 from hermes_relay.protocol import (build_contact_request,  # noqa: E402
-                                   build_message_envelope, build_receipt,
-                                   make_invite)
+                                   build_message_envelope,
+                                   build_prekey_bundle, build_prekey_fetch,
+                                   build_receipt, make_invite)
 
 OUT = Path(__file__).resolve().parent.parent / "docs" / "test-vectors.json"
 
@@ -58,6 +66,16 @@ ALICE_ADDRS = ["192.0.2.10:8799", "198.51.100.3:8799"]  # RFC 5737 TEST-NET
 BOB_ADDRS = ["192.0.2.20:8799"]
 FIXED_TS = 1734044400.0
 FIXED_MSG_ID = "0123456789abcdeffedcba9876543210"
+FIXED_MSG_ID_V2 = "fedcba98765432100123456789abcdef"
+FIXED_MSG_ID_V2_SPK = "00112233445566778899aabbccddeeff"
+# The vector SPK lives 7 days, NOT the production 30 (PREKEYS):
+# deliberately shorter than the 30-day bundle max age, so the
+# expired-SPK negative isolates the SPK-expiry check — at 30 days
+# the bundle would be rejected for staleness first and the negative
+# would prove nothing about expiry.
+VECTOR_SPK_LIFETIME = 7 * 86400.0
+BOB_SPK_ID = "spk-bob-test-vector"
+BOB_OPK_ID = "opk-bob-test-vector"
 
 
 def _seed(label: str) -> bytes:
@@ -183,6 +201,60 @@ def main() -> None:
     record = build_endpoint_record(alice, ALICE_ADDRS,
                                    seq=int(FIXED_TS), now=FIXED_TS)
 
+    # -- v2 prekeys (PROTOCOL §3.1 / §5.6) ---------------------------------
+    # Bob's SPK + one OPK. Recorded instances (see the module
+    # docstring): the pairs are drawn at random by this script and
+    # published in full — secrets included — as test material.
+    bob_spk = generate_prekey_pair()
+    bob_opk = generate_prekey_pair()
+    bob_spk_public = {"id": BOB_SPK_ID, "x_pub": bob_spk.x_pub_b64,
+                      "pq_pub": bob_spk.pq_pub_b64,
+                      "expires": FIXED_TS + VECTOR_SPK_LIFETIME}
+    bob_opk_public = {"id": BOB_OPK_ID, "x_pub": bob_opk.x_pub_b64,
+                      "pq_pub": bob_opk.pq_pub_b64}
+    bob_prekeys_case = {
+        "spk": {**bob_spk_public,
+                "x_secret": b64e(bob_spk.x_secret),
+                "pq_secret": b64e(bob_spk.pq_sk)},
+        "opk": {**bob_opk_public,
+                "x_secret": b64e(bob_opk.x_secret),
+                "pq_secret": b64e(bob_opk.pq_sk)},
+        "note": "TEST prekeys, published on purpose like the identity "
+                "secrets above. A checker plays the recipient with "
+                "these private halves via its prekey lookup (§5.6).",
+    }
+    # v2 HKDF step (§3.1 step 5): ss3 present in OPK mode, omitted in
+    # SPK-only mode — the two derived keys must differ.
+    v2_ss = [bytes(range(32 * i, 32 * i + 32)) for i in range(4)]
+    hkdf_v2_case = {
+        "ss1_eph_x_spk_hex": v2_ss[0].hex(),
+        "ss2_sender_x_spk_hex": v2_ss[1].hex(),
+        "ss3_eph_x_opk_hex": v2_ss[2].hex(),
+        "ss_mlkem_hex": v2_ss[3].hex(),
+        "info": "hermes-relay/hybrid-kem/v2",
+        "salt": "32 zero bytes",
+        "derived_key_opk_mode_hex":
+            _hybrid_key_v2(v2_ss[0], v2_ss[1], v2_ss[2], v2_ss[3]).hex(),
+        "derived_key_spk_only_hex":
+            _hybrid_key_v2(v2_ss[0], v2_ss[1], None, v2_ss[3]).hex(),
+    }
+    bundle = build_prekey_bundle(bob, bob_spk_public, [bob_opk_public],
+                                 ts=FIXED_TS)
+    fetch = build_prekey_fetch(alice, ALICE_ADDRS, ts=FIXED_TS)
+    v2_prekey_arg = {"spk_id": BOB_SPK_ID,
+                     "spk_x_pub": bob_spk.x_pub_b64,
+                     "spk_pq_pub": bob_spk.pq_pub_b64,
+                     "opk": {"id": BOB_OPK_ID,
+                             "x_pub": bob_opk.x_pub_b64,
+                             "pq_pub": bob_opk.pq_pub_b64}}
+    envelope_v2, inner_v2 = build_message_envelope(
+        alice, bob_card, "hello over v2, with a one-time prekey 🦆",
+        msg_id=FIXED_MSG_ID_V2, ts=FIXED_TS, prekey=v2_prekey_arg)
+    envelope_v2_spk, inner_v2_spk = build_message_envelope(
+        alice, bob_card, "hello over v2, SPK-only (pool drained)",
+        msg_id=FIXED_MSG_ID_V2_SPK, ts=FIXED_TS,
+        prekey={**v2_prekey_arg, "opk": None})
+
     vectors = {
         "format": "hermes-relay-test-vectors",
         "version": 1,
@@ -212,6 +284,36 @@ def main() -> None:
         "endpoint_record": {
             "object": record, "relay_id": identity_relay_id(alice),
             "verify_now": FIXED_TS + 60,
+        },
+        "hkdf_hybrid_key_v2": hkdf_v2_case,
+        "bob_prekeys": bob_prekeys_case,
+        "prekey_bundle": {
+            "object": bundle, "from": "bob",
+            "verify_now": FIXED_TS + 60,
+            "note": "verify against Bob's pinned card (§5.6): both "
+                    "signature halves, from == card sign_pub, SPK "
+                    "unexpired at verify_now",
+        },
+        "prekey_fetch": {
+            "object": fetch, "from": "alice",
+            "verify_now": FIXED_TS,
+            "note": "dual-signed request (§5.6); ts must be within "
+                    "900 s of the verifier's clock",
+        },
+        "message_envelope_v2": {
+            "envelope": envelope_v2, "from": "alice", "to": "bob",
+            "mode": "opk",
+            "expected_inner_payload": inner_v2,
+            "note": "open with a prekey lookup returning Bob's SPK "
+                    "and the named OPK's private halves (§3.1); a "
+                    "successful open consumes the OPK",
+        },
+        "message_envelope_v2_spk_only": {
+            "envelope": envelope_v2_spk, "from": "alice", "to": "bob",
+            "mode": "spk_only",
+            "expected_inner_payload": inner_v2_spk,
+            "note": "no opk_id: open with the SPK halves only; "
+                    "nothing is consumed",
         },
         "negative_vectors": [
             {"kind": "dual_signature_stripped_pq",
@@ -244,6 +346,39 @@ def main() -> None:
              "description": "endpoint record verified against a "
                             "different Relay ID must be rejected "
                             "(§12.3)"},
+            {"kind": "prekey_bundle_stripped_pq",
+             "description": "prekey bundle with pq_sig removed or "
+                            "emptied must FAIL verification (§5.6: "
+                            "both halves required, as everywhere)"},
+            {"kind": "prekey_bundle_expired_spk",
+             "description": "prekey bundle verified after its SPK "
+                            "expires must be rejected entire (§5.6)"},
+            {"kind": "prekey_fetch_stale",
+             "description": "prekey fetch verified more than 900 s "
+                            "from its signed ts must be rejected "
+                            "(§5.6)"},
+            {"kind": "v2_envelope_stripped_opk_id",
+             "description": "OPK-mode v2 envelope with opk_id "
+                            "removed must fail to open — no silent "
+                            "SPK-only downgrade of an OPK envelope "
+                            "(§3.1)"},
+            {"kind": "v2_envelope_no_v1_fallback",
+             "description": "a v2 envelope (eph_pub present) opened "
+                            "without a prekey lookup must fail — "
+                            "never fall back to the v1 static path "
+                            "(§3.1)"},
+            {"kind": "v2_envelope_consumed_opk",
+             "description": "OPK-mode v2 envelope whose lookup no "
+                            "longer holds the named OPK must fail to "
+                            "open (§3.1). The vector proves the "
+                            "lookup-miss rejection; that consumption "
+                            "itself is a hard DELETE is proven by "
+                            "the reference suite (test_prekeys_*)"},
+            {"kind": "v2_envelope_injected_opk_id",
+             "description": "an opk_id injected onto a captured "
+                            "SPK-only v2 envelope must fail to open "
+                            "and must NOT consume the named OPK — "
+                            "the outer fields are unsigned (§3.1)"},
         ],
     }
     OUT.write_text(json.dumps(vectors, indent=2, ensure_ascii=False) + "\n",

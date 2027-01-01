@@ -9,8 +9,10 @@ with step 5, because consuming an OPK at ingress would leave the
 stored wire ciphertext unreadable by the client's v1-only read
 path (see ROADMAP). Step 5 (client send/read paths + daemon v2
 ingress; incoming v2 payloads are stored re-encrypted under the
-local data key) landed 2026-12-18. Steps 6–7 (the full two-daemon
-integration drill, docs/vectors) remain. This is
+local data key) landed 2026-12-18. Step 6 (the full two-daemon
+integration drill) landed 2026-12-29 and step 7 (PROTOCOL.md
+§3.1/§5.6/§8/§11 + the v2 test vectors + §13 checklist items
+18–25) landed 2027-01-01 — the design is fully implemented. This is
 the design the ROADMAP's "Forward secrecy via one-time prekeys
 (PQXDH-style)" item asked for, written before implementation, per
 the project's design-first rule (the same way docs/GROUPS.md
